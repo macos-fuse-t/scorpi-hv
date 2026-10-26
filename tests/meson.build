@@ -429,7 +429,8 @@ if hypervisor_backend == 'hvf'
 
   foreach test_name : ['legacy_framebuffer_test', 'legacy_framebuffer_mode_test',
       'vhost_gpu_ums_test', 'vhost_gpu_display_test', 'hvf_abort_decode_test',
-      'hvf_memory_ranges_test', 'hvf_vm_config_test', 'hvf_suspend_request_test']
+      'hvf_memory_ranges_test', 'hvf_vm_config_test', 'hvf_suspend_request_test',
+      'hvf_reset_test']
     regression_test = executable(
       test_name,
       files(test_name + '.c'),

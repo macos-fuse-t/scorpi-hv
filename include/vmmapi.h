@@ -276,6 +276,9 @@ int	vm_debug_cpus(struct vmctx *ctx, cpuset_t *cpus);
 int	vm_activate_cpu(struct vcpu *vcpu);
 int	vm_suspend_all_cpus(struct vmctx *ctx);
 int	vm_suspend_cpu(struct vcpu *vcpu);
+#if defined(__APPLE__) && defined(__aarch64__)
+bool vm_cpu_has_pending_suspend(struct vcpu *vcpu);
+#endif
 int	vm_resume_all_cpus(struct vmctx *ctx);
 int	vm_resume_cpu(struct vcpu *vcpu);
 #if defined(__aarch64__)

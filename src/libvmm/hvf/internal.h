@@ -29,6 +29,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <pthread.h>
 #include <arch/arm64/hyperv.h>
 
 enum {
@@ -66,6 +67,13 @@ struct vmctx {
 	struct mem_range  mem_ranges[VM_MAX_MEMORY_SEGMENTS];
 	char	*name;
 	bool el2_enabled;
+
+	/* All vCPU owner threads rendezvous before touching shared reset state. */
+	pthread_mutex_t reset_mutex;
+	pthread_cond_t reset_cond;
+	unsigned reset_arrived;
+	unsigned reset_generation;
+	int reset_error;
 
     cpuset_t active_cpus;
     cpuset_t suspended_cpus;

@@ -498,6 +498,11 @@ vm_wait_for_vcpu_active(struct vmctx *ctx, struct vcpu *vcpu)
 
 	vm_active_cpus(ctx, &active_cpus);
 	while (!SCORPI_CPU_ISSET(vcpu_id(vcpu), &active_cpus)) {
+#if defined(__APPLE__) && defined(__aarch64__)
+		/* Parked APs must service reset without reentering the old guest. */
+		if (vm_cpu_has_pending_suspend(vcpu))
+			return;
+#endif
 		usleep(100);
 		vm_active_cpus(ctx, &active_cpus);
 	}

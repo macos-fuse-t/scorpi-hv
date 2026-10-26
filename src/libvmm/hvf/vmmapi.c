@@ -165,6 +165,12 @@ vcpu_take_suspend(struct vcpu *vcpu)
 	return atomic_exchange(&vcpu->pending_suspend, VM_SUSPEND_NONE);
 }
 
+bool
+vm_cpu_has_pending_suspend(struct vcpu *vcpu)
+{
+	return atomic_load(&vcpu->pending_suspend) != VM_SUSPEND_NONE;
+}
+
 static int guest_vaddr2paddr(struct vcpu *vcpu, uint64_t vaddr,
     uint64_t *paddr);
 
@@ -230,7 +236,7 @@ vcpu_reset_el2_state(struct vcpu *vcpu)
 	hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_HCR_EL2, HCR_EL2_RW);
 	hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_CPTR_EL2, 0);
 	hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_MDCR_EL2, 0);
-	hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_SPSR_EL2, 0x5C0);
+	hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_SPSR_EL2, PSR_DAIF);
 	hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_ELR_EL2, 0);
 	hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_ESR_EL2, 0);
 	hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_FAR_EL2, 0);
@@ -360,6 +366,8 @@ vm_close(struct vmctx *ctx)
 		}
 	}
 	hv_vm_destroy();
+	pthread_cond_destroy(&ctx->reset_cond);
+	pthread_mutex_destroy(&ctx->reset_mutex);
 	free(ctx->name);
 	free(ctx);
 }
@@ -455,6 +463,47 @@ hyperv_inject(void *arg, uint32_t pending)
 	    HV_GIC_REDISTRIBUTOR_REG_GICR_ISPENDR0, pending) == HV_SUCCESS ? 0 : -1;
 }
 
+/* Reset only controls needed before firmware can initialize its own context.
+ * Arm DEN0022E 6.4.3: masked exceptions, little endian, MMU/caches off.
+ * Disable the old OS timer before firmware unmasks interrupts.
+ */
+static int
+vcpu_reset_boot_state(struct vcpu *vcpu)
+{
+	if (hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_SCTLR_EL1,
+	    SCTLR_RES1 | SCTLR_SED | SCTLR_ITD) != HV_SUCCESS ||
+	    hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_SPSR_EL1, PSR_DAIF)
+	    != HV_SUCCESS ||
+	    hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_CNTV_CTL_EL0, 0)
+	    != HV_SUCCESS)
+		return (-1);
+	if (vcpu->ctx->el2_enabled &&
+	    hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_SCTLR_EL2, 0x30c50830)
+	    != HV_SUCCESS)
+		return (-1);
+	return (0);
+}
+
+static void
+vcpu_reset_barrier(struct vmctx *ctx)
+{
+	unsigned generation, count = 0;
+
+	while (count < MAX_VCPUS && ctx->vcpus[count] != NULL)
+		count++;
+	pthread_mutex_lock(&ctx->reset_mutex);
+	generation = ctx->reset_generation;
+	if (++ctx->reset_arrived == count) {
+		ctx->reset_arrived = 0;
+		ctx->reset_generation++;
+		pthread_cond_broadcast(&ctx->reset_cond);
+	} else {
+		while (generation == ctx->reset_generation)
+			pthread_cond_wait(&ctx->reset_cond, &ctx->reset_mutex);
+	}
+	pthread_mutex_unlock(&ctx->reset_mutex);
+}
+
 int
 vm_vcpu_init(struct vcpu *vcpu)
 {
@@ -480,13 +529,8 @@ vm_vcpu_init(struct vcpu *vcpu)
 
 	// If starting in AArch64 state, the SPSR_ELx.{D,A,I,F} bits must be set
 	// to {1, 1, 1, 1}.
-	hv_vcpu_set_sys_reg(vcpu->vcpu, HV_SYS_REG_SPSR_EL1, 0x5C0);
-	if (vcpu_reset_el2_state(vcpu) != 0)
+	if (vcpu_reset_boot_state(vcpu) != 0 || vcpu_reset_el2_state(vcpu) != 0)
 		return (-1);
-
-	//
-
-	// hv_vcpu_set_sys_reg(vcpu->vcpu,  HV_SYS_REG_SCTLR_EL1, 0x30100180);
 
 	/* Preserve the existing Windows boot workaround: with Apple's vGIC,
 	 * winload accesses PMCR_EL0 during boot. This PMU version exposure
@@ -521,6 +565,8 @@ vm_vcpu_init(struct vcpu *vcpu)
 #ifdef VCPU_WATCHDOG
 	vm_create_watchdog();
 #endif
+	/* GIC topology is final after first run: wait for every AP's affinity. */
+	vcpu_reset_barrier(vcpu->ctx);
 	return (0);
 }
 
@@ -536,14 +582,34 @@ vm_vcpu_deinit(struct vcpu *vcpu)
 int
 vcpu_reset(struct vcpu *vcpu)
 {
-	/* The CPU issuing PSCI SYSTEM_RESET handles its request directly. */
+	struct vmctx *ctx = vcpu->ctx;
+	int error = 0;
+
 	(void)vcpu_take_suspend(vcpu);
+	/* hv_gic_create fixes the topology once vCPUs run: destroying and
+	 * recreating them on warm reset corrupts redistributor/SGI routing.
+	 * First bring EVERY owner thread out of the old guest, including APs
+	 * already parked by CPU_OFF. No CPU can run while GIC state resets.
+	 */
+	vcpu_reset_barrier(ctx);
 	if (vcpu_id(vcpu) == 0) {
-		arm64_hyperv_reset(&vcpu->ctx->hyperv);
-		hv_gic_reset();
+		arm64_hyperv_reset(&ctx->hyperv);
+		ctx->reset_error = hv_gic_reset() == HV_SUCCESS ? 0 : -1;
 	}
-	vm_vcpu_deinit(vcpu);
-	return vm_vcpu_init(vcpu);
+	vcpu_reset_barrier(ctx);
+
+	vcpu_clear_pending_registers(vcpu);
+	vcpu_reset_emulated_state(vcpu);
+	vcpu_reset_register_state(vcpu);
+	if (vcpu_reset_boot_state(vcpu) != 0 || vcpu_reset_el2_state(vcpu) != 0 ||
+	    hv_vcpu_set_reg(vcpu->vcpu, HV_REG_CPSR,
+	    PSR_DAIF | (ctx->el2_enabled ? PSR_M_EL2h : PSR_M_EL1h)) != HV_SUCCESS ||
+	    hv_vcpu_set_vtimer_mask(vcpu->vcpu, false) != HV_SUCCESS)
+		error = -1;
+	if (ctx->hyperv.timers_enabled)
+		arm64_hyperv_set_vp(&ctx->hyperv, vcpu->vcpuid, hyperv_kick, vcpu);
+	vcpu_reset_barrier(ctx);
+	return error != 0 ? error : ctx->reset_error;
 }
 
 void
@@ -2195,6 +2261,11 @@ vm_run(struct vcpu *vcpu, struct vm_run *vmrun)
 	}
 
 	do {
+		vme->u.suspended.how = vcpu_take_suspend(vcpu);
+		if (vme->u.suspended.how != VM_SUSPEND_NONE) {
+			vme->exitcode = VM_EXITCODE_SUSPENDED;
+			return (0);
+		}
 		if (vcpu->ctx->hyperv.timers_enabled &&
 		    arm64_hyperv_process_timers(&vcpu->ctx->hyperv,
 		    vcpu->vcpuid, hyperv_inject, vcpu) != 0) {

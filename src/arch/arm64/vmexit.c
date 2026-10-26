@@ -125,11 +125,11 @@ vmexit_suspend(struct vmctx *ctx, struct vcpu *vcpu, struct vm_run *vmrun)
 
 		if (vm_activate_cpu(reset_vcpu) == EBUSY)
 			return (VMEXIT_CONTINUE);
-		if (bhyve_reset_devices(ctx) != 0)
-			return (VMEXIT_ABORT);
 		SCORPI_CPU_ZERO(&running_cpumask);
 		SCORPI_CPU_SET_ATOMIC(0, &running_cpumask);
 		if (vcpu_reset(reset_vcpu) != 0)
+			return (VMEXIT_ABORT);
+		if (bhyve_reset_devices(ctx) != 0)
 			return (VMEXIT_ABORT);
 		vm_set_register(reset_vcpu, VM_REG_GUEST_X0, VM_FDT_BASE);
 		vm_set_register(reset_vcpu, VM_REG_GUEST_PC,

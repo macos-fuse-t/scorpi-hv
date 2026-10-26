@@ -188,6 +188,8 @@ vm_openf(const char *name, int flags)
 	}
 	ctx = malloc(sizeof(struct vmctx));
 	memset(ctx, 0, sizeof(*ctx));
+	pthread_mutex_init(&ctx->reset_mutex, NULL);
+	pthread_cond_init(&ctx->reset_cond, NULL);
 	ctx->el2_enabled = el2_enabled;
 	/*
 	 * Our Microsoft interface includes legacy HVC #1 hypercalls. With
@@ -197,6 +199,8 @@ vm_openf(const char *name, int flags)
 	 */
 	ctx->hyperv_enabled = hyperv_config_enabled(el2_enabled);
 	if (arm64_hyperv_init(&ctx->hyperv) != 0) {
+		pthread_cond_destroy(&ctx->reset_cond);
+		pthread_mutex_destroy(&ctx->reset_mutex);
 		free(ctx);
 		hv_vm_destroy();
 		return NULL;
