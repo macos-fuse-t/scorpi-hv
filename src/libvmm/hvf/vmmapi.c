@@ -601,7 +601,14 @@ vcpu_reset(struct vcpu *vcpu)
 	vcpu_clear_pending_registers(vcpu);
 	vcpu_reset_emulated_state(vcpu);
 	vcpu_reset_register_state(vcpu);
-	if (vcpu_reset_boot_state(vcpu) != 0 || vcpu_reset_el2_state(vcpu) != 0 ||
+	/* GIC device reset leaves CPU active priorities intact. Drop the old
+	 * running priority before firmware or the next OS enables interrupts.
+	 */
+	if (hv_gic_set_icc_reg(vcpu->vcpu, HV_GIC_ICC_REG_AP0R0_EL1, 0)
+	    != HV_SUCCESS ||
+	    hv_gic_set_icc_reg(vcpu->vcpu, HV_GIC_ICC_REG_AP1R0_EL1, 0)
+	    != HV_SUCCESS ||
+	    vcpu_reset_boot_state(vcpu) != 0 || vcpu_reset_el2_state(vcpu) != 0 ||
 	    hv_vcpu_set_reg(vcpu->vcpu, HV_REG_CPSR,
 	    PSR_DAIF | (ctx->el2_enabled ? PSR_M_EL2h : PSR_M_EL1h)) != HV_SUCCESS ||
 	    hv_vcpu_set_vtimer_mask(vcpu->vcpu, false) != HV_SUCCESS)

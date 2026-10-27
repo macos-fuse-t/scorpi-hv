@@ -3,6 +3,7 @@
 #define hv_vcpu_set_trap_debug_exceptions test_trap_debug
 #define hv_vcpu_set_trap_debug_reg_accesses test_trap_debug_regs
 #define hv_gic_reset test_gic_reset
+#define hv_gic_set_icc_reg test_set_icc_reg
 #define hv_vcpu_set_reg test_set_reg
 #define hv_vcpu_set_sys_reg test_set_sys_reg
 #define hv_vcpu_get_sys_reg test_get_sys_reg
@@ -19,6 +20,7 @@ static _Thread_local unsigned thread_cpu;
 static _Thread_local bool restored_mmu;
 static uint64_t sysregs[4][65536], cold_sysregs[4][65536];
 static bool fail_sysreg;
+static uint64_t active_priorities[4][2];
 
 hv_return_t test_gic_reset(void)
 {
@@ -26,6 +28,16 @@ hv_return_t test_gic_reset(void)
     assert(atomic_load(&restored) == 0);
     atomic_fetch_add(&gic_resets, 1);
     return fail_gic ? HV_ERROR : HV_SUCCESS;
+}
+hv_return_t test_set_icc_reg(hv_vcpu_t cpu, hv_gic_icc_reg_t reg,
+    uint64_t value)
+{
+    assert(!cold_phase && atomic_load(&gic_resets) == 1);
+    assert(cpu >= 100 && cpu < 104 && value == 0);
+    assert(reg == HV_GIC_ICC_REG_AP0R0_EL1 ||
+        reg == HV_GIC_ICC_REG_AP1R0_EL1);
+    active_priorities[cpu - 100][reg == HV_GIC_ICC_REG_AP1R0_EL1] = value;
+    return HV_SUCCESS;
 }
 hv_return_t test_set_reg(hv_vcpu_t cpu, hv_reg_t reg, uint64_t value)
 {
@@ -137,6 +149,10 @@ int main(void)
         fail_gic = run == 49;
         for (unsigned i = 0; i < 4; i++) {
             cpus[i].ctx = &ctx; cpus[i].vcpuid = i; cpus[i].vcpu = i + 100;
+            // Apple's GIC reset preserves these CPU interface registers.
+            // A leftover priority must not block the next OS clock interrupt.
+            active_priorities[i][0] = 1;
+            active_priorities[i][1] = 4;
             /* Model active OS controls and dirty firmware-owned context. */
             sysregs[i][HV_SYS_REG_SCTLR_EL1] = UINT64_MAX;
             sysregs[i][HV_SYS_REG_SPSR_EL1] = UINT64_MAX;
@@ -161,6 +177,8 @@ int main(void)
             assert(sysregs[i][HV_SYS_REG_SCTLR_EL1] == cold_sysregs[i][HV_SYS_REG_SCTLR_EL1]);
             assert(sysregs[i][HV_SYS_REG_SPSR_EL1] == cold_sysregs[i][HV_SYS_REG_SPSR_EL1]);
             assert(sysregs[i][HV_SYS_REG_CNTV_CTL_EL0] == 0);
+            assert(active_priorities[i][0] == 0);
+            assert(active_priorities[i][1] == 0);
             /* Reset must leave firmware-owned context alone. */
             assert(sysregs[i][HV_SYS_REG_TTBR0_EL1] == UINT64_MAX);
             assert(sysregs[i][HV_SYS_REG_TTBR1_EL1] == UINT64_MAX);
