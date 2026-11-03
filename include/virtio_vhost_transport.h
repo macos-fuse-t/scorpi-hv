@@ -29,6 +29,9 @@ int virtio_vhost_transport_bind_device(const char *backend_id,
     virtio_vhost_device_features_cb device_features_cb,
     virtio_vhost_event_cb event_cb, void *opaque);
 void virtio_vhost_transport_clear_transport(const char *backend_id);
+/* Wait for backend reset completion, without holding the device mutex. */
+int virtio_vhost_transport_reset_device(const char *backend_id,
+    uint32_t reset_generation);
 int virtio_vhost_transport_notify_queue_kick(const char *backend_id,
     uint32_t queue_index);
 /* Nonblocking with respect to renderer execution. Called on the host event

@@ -92,6 +92,7 @@ struct pci_vhost_softc {
 	struct vqueue_info queues[VHOST_GPU_QUEUE_CAPACITY];
 	int reset_fds[2];
 	struct mevent *reset_event;
+	bool device_reset_pending;
 	uint64_t next_queue_reset;
 	struct scorpi_vhost_queue_reset queue_resets[VHOST_GPU_QUEUE_CAPACITY];
 	bool queue_reset_send[VHOST_GPU_QUEUE_CAPACITY];
@@ -113,6 +114,7 @@ extern uuid_t vm_uuid;
 static void pci_vhost_bind_callbacks(struct pci_vhost_softc *sc);
 static void pci_vhost_reset(void *vsc);
 static void pci_vhost_queue_reset(void *vsc, struct vqueue_info *vq);
+static void pci_vhost_wake_reset(struct pci_vhost_softc *sc);
 static void pci_vhost_complete_queue_reset(struct pci_vhost_softc *sc,
     uint32_t index);
 static void pci_vhost_neg_features(void *vsc, uint64_t negotiated_features);
@@ -819,7 +821,12 @@ pci_vhost_reset(void *vsc)
 	pci_vhost_blank_legacy_fb(sc);
 	pci_vhost_set_legacy_scanout(sc);
 	vi_reset_dev(&sc->vsc_vs);
+	/* Status zero releases the guest's queue memory. Keep it nonzero until
+	 * the renderer has joined every reader of the old device generation. */
+	sc->device_reset_pending = true;
+	sc->vsc_vs.vs_status = VIRTIO_CONFIG_S_NEEDS_RESET;
 	pci_vhost_bind_callbacks(sc);
+	pci_vhost_wake_reset(sc);
 }
 
 static void
@@ -965,6 +972,12 @@ pci_vhost_queue_reset(void *vsc, struct vqueue_info *vq)
 	};
 	sc->queue_reset_send[i] = true;
 	pci_vhost_bind_callbacks(sc);
+	pci_vhost_wake_reset(sc);
+}
+
+static void
+pci_vhost_wake_reset(struct pci_vhost_softc *sc)
+{
 	const uint8_t byte = 1;
 	ssize_t rc;
 	do {
@@ -984,6 +997,22 @@ pci_vhost_send_queue_resets(int fd, enum ev_type type, void *opaque)
 	do {
 		nread = read(fd, bytes, sizeof(bytes));
 	} while (nread > 0 || (nread < 0 && errno == EINTR));
+	pthread_mutex_lock(&sc->vsc_mtx);
+	const bool reset = sc->device_reset_pending;
+	const uint32_t generation = sc->vhost.reset_generation;
+	pthread_mutex_unlock(&sc->vsc_mtx);
+	if (reset) {
+		const int rc = virtio_vhost_transport_reset_device(
+		    sc->vhost.backend_id, generation);
+		pthread_mutex_lock(&sc->vsc_mtx);
+		if (rc == 0 && sc->vhost.reset_generation == generation) {
+			sc->device_reset_pending = false;
+			sc->vsc_vs.vs_status = 0;
+		}
+		pthread_mutex_unlock(&sc->vsc_mtx);
+		if (rc != 0)
+			EPRINTLN("virtio-gpu: device reset delivery failed; reset remains pending");
+	}
 	for (uint32_t i = 0; i < VHOST_GPU_QUEUE_CAPACITY; ++i) {
 		pthread_mutex_lock(&sc->vsc_mtx);
 		const bool send = sc->queue_reset_send[i] && sc->vhost.queue_resetting[i];

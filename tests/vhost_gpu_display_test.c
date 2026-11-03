@@ -10,6 +10,33 @@ int raw_stdio;
 static bool surface_active;
 static char events[64];
 static unsigned event_count;
+static bool fail_reset, supersede_reset;
+static struct pci_vhost_softc *reset_device;
+static unsigned resets;
+
+int virtio_vhost_transport_reset_device(const char *backend_id,
+    uint32_t generation)
+{
+	(void)backend_id;
+	assert(pthread_mutex_trylock(&reset_device->vsc_mtx) == 0);
+	pthread_mutex_unlock(&reset_device->vsc_mtx);
+	assert(generation == reset_device->vhost.reset_generation);
+	assert(reset_device->vsc_vs.vs_status != 0);
+	++resets;
+	if (supersede_reset) {
+		supersede_reset = false;
+		++reset_device->vhost.reset_generation;
+	}
+	return (fail_reset ? -1 : 0);
+}
+
+int virtio_vhost_transport_request_queue_reset(const char *backend_id,
+    const struct scorpi_vhost_queue_reset *reset)
+{
+	(void)backend_id; (void)reset;
+	assert(false);
+	return (-1);
+}
 
 static void record(char event)
 {
@@ -60,6 +87,14 @@ int pci_vhost_bind_transport(struct pci_vhost_state *state, struct vmctx *ctx,
 }
 
 void pci_lintr_deassert(struct pci_devinst *pi) { (void)pi; }
+int pci_msix_table_bar(struct pci_devinst *pi) { (void)pi; return (3); }
+int pci_msix_pba_bar(struct pci_devinst *pi) { (void)pi; return (3); }
+uint64_t pci_emul_msix_tread(struct pci_devinst *pi, uint64_t offset, int size)
+{
+	(void)pi; (void)offset; (void)size;
+	assert(false);
+	return (0);
+}
 
 int main(void)
 {
@@ -83,9 +118,27 @@ int main(void)
 	sc.legacy_fb_size = sizeof(firmware_pixels);
 	sc.resx = sc.resy = 2;
 	snprintf(sc.legacy_fb_shm_name, sizeof(sc.legacy_fb_shm_name), "legacy");
+	assert(pipe(sc.reset_fds) == 0);
+	assert(fcntl(sc.reset_fds[0], F_SETFL, O_NONBLOCK) == 0);
+	assert(fcntl(sc.reset_fds[1], F_SETFL, O_NONBLOCK) == 0);
 	sc.renderer_surface_active = surface_active = true;
 	memset(firmware_pixels, 0xaa, sizeof(firmware_pixels));
 	vi_pci_reset(&pi);
+	/* Reset is not complete while the renderer may still read old rings. */
+	assert(pci_vhost_barread(&pi, VHOST_GPU_MODERN_BAR,
+	    VIRTIO_PCI_COMMON_STATUS, 1) != 0);
+	reset_device = &sc;
+	fail_reset = true;
+	pci_vhost_send_queue_resets(sc.reset_fds[0], EVF_READ, &sc);
+	assert(sc.device_reset_pending && sc.vsc_vs.vs_status != 0);
+	fail_reset = false;
+	supersede_reset = true;
+	pci_vhost_send_queue_resets(sc.reset_fds[0], EVF_READ, &sc);
+	assert(sc.device_reset_pending && sc.vsc_vs.vs_status != 0);
+	pci_vhost_send_queue_resets(sc.reset_fds[0], EVF_READ, &sc);
+	assert(!sc.device_reset_pending && sc.vsc_vs.vs_status == 0 && resets == 3);
+	pci_vhost_send_queue_resets(sc.reset_fds[0], EVF_READ, &sc);
+	assert(resets == 3);
 	assert(!sc.renderer_surface_active && !sc.renderer_scanout_active);
 	assert(event_count == 2 && events[0] == 'U' && events[1] == 'L');
 	for (unsigned i = 0; i < sizeof(firmware_pixels); i++)
@@ -136,5 +189,7 @@ int main(void)
 	for (unsigned i = 0; i < sizeof(firmware_pixels); i++)
 		assert(firmware_pixels[i] == 0);
 	pthread_mutex_destroy(&sc.vsc_mtx);
+	close(sc.reset_fds[0]);
+	close(sc.reset_fds[1]);
 	return (0);
 }

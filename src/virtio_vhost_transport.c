@@ -750,6 +750,34 @@ virtio_vhost_transport_send_transport_setup(
 	return (0);
 }
 
+int
+virtio_vhost_transport_reset_device(const char *backend_id,
+    uint32_t reset_generation)
+{
+	if (!backend_id)
+		return (-1);
+	pthread_mutex_lock(&backends_lock);
+	struct virtio_vhost_transport *backend =
+	    virtio_vhost_transport_find_locked(backend_id);
+	pthread_mutex_unlock(&backends_lock);
+	if (!backend)
+		return (-1);
+
+	pthread_mutex_lock(&backend->io_mtx);
+	pthread_mutex_lock(&backends_lock);
+	const bool valid = backend->connected && backend->fd >= 0 &&
+	    backend->transport.reset_generation == reset_generation;
+	const int fd = valid ? dup(backend->fd) : -1;
+	pthread_mutex_unlock(&backends_lock);
+	const int rc = fd < 0 ? -1 :
+	    virtio_vhost_transport_send_reset_if_needed(backend, fd, reset_generation);
+	if (fd >= 0)
+		close(fd);
+	pthread_mutex_unlock(&backend->io_mtx);
+	virtio_vhost_transport_dispatch_events(backend);
+	return (rc);
+}
+
 static bool
 virtio_vhost_transport_valid_name(const char *name)
 {
