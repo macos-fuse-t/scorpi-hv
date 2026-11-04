@@ -278,10 +278,15 @@ pci_vhost_backend_event(void *opaque, const struct scorpi_vhost_msg *msg)
 	case SCORPI_VHOST_MSG_SCANOUT:
 		pci_vhost_apply_renderer_scanout(sc, &msg->payload.scanout);
 		break;
-	case SCORPI_VHOST_MSG_DISPLAY_SURFACE:
-		pci_vhost_apply_renderer_display_surface(sc,
-		    &msg->payload.display_surface);
+	case SCORPI_VHOST_MSG_DISPLAY_SURFACE: {
+		struct scorpi_vhost_display_surface surface = {0};
+		if (msg->header.size != offsetof(struct scorpi_vhost_display_surface, source_width) &&
+		    msg->header.size != sizeof(surface))
+			break;
+		memcpy(&surface, &msg->payload.display_surface, msg->header.size);
+		pci_vhost_apply_renderer_display_surface(sc, &surface);
 		break;
+	}
 	case SCORPI_VHOST_MSG_DIRTY_RECT:
 		if (sc->renderer_scanout_active || sc->renderer_surface_active)
 			pci_vhost_apply_renderer_dirty_rect(
@@ -420,9 +425,10 @@ pci_vhost_apply_renderer_display_surface(struct pci_vhost_softc *sc,
 	PRINTLN(
 	    "virtio-gpu-vhost: renderer display surface apply enter surface=%llu",
 	    (unsigned long long)surface->surface_id);
-	console_set_display_surface(true, surface->width, surface->height,
+	console_set_display_surface_viewport(true, surface->width, surface->height,
 	    surface->format, surface->handle_type, surface->surface_id,
-	    surface->fence_value, diagnostic_sequence);
+	    surface->fence_value, diagnostic_sequence,
+	    surface->source_width, surface->source_height);
 	PRINTLN(
 	    "virtio-gpu-vhost: renderer display surface set complete surface=%llu",
 	    (unsigned long long)surface->surface_id);

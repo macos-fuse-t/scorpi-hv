@@ -81,6 +81,8 @@ static struct {
 	uint64_t display_surface_id;
 	uint64_t display_surface_fence_value;
 	uint64_t display_surface_diagnostic_sequence;
+	uint32_t display_surface_source_width;
+	uint32_t display_surface_source_height;
 	bool hdpi;
 
 	bool hardware_mouse;
@@ -152,6 +154,15 @@ console_set_display_surface(bool active, int w, int h, uint32_t format,
     uint32_t handle_type, uint64_t surface_id, uint64_t fence_value,
     uint64_t diagnostic_sequence)
 {
+	console_set_display_surface_viewport(active, w, h, format, handle_type,
+	    surface_id, fence_value, diagnostic_sequence, 0, 0);
+}
+
+void
+console_set_display_surface_viewport(bool active, int w, int h, uint32_t format,
+    uint32_t handle_type, uint64_t surface_id, uint64_t fence_value,
+    uint64_t diagnostic_sequence, uint32_t source_width, uint32_t source_height)
+{
 	char data[BUFSIZE];
 
 	console.display_surface_active = active;
@@ -162,6 +173,8 @@ console_set_display_surface(bool active, int w, int h, uint32_t format,
 	console.display_surface_id = surface_id;
 	console.display_surface_fence_value = fence_value;
 	console.display_surface_diagnostic_sequence = diagnostic_sequence;
+	console.display_surface_source_width = source_width;
+	console.display_surface_source_height = source_height;
 
 	if (active) {
 		snprintf(data, sizeof(data),
@@ -169,6 +182,8 @@ console_set_display_surface(bool active, int w, int h, uint32_t format,
 		    "\"data\": { "
 		    "\"width\": %d, "
 		    "\"height\": %d, "
+		    "\"source_width\": %u, "
+		    "\"source_height\": %u, "
 		    "\"format\": %u, "
 		    "\"handle_type\": %u, "
 		    "\"surface_id\": %llu, "
@@ -176,7 +191,7 @@ console_set_display_surface(bool active, int w, int h, uint32_t format,
 		    "\"diagnostic_sequence\": %llu"
 		    "}"
 		    "}",
-		    w, h, format, handle_type,
+		    w, h, source_width, source_height, format, handle_type,
 		    (unsigned long long)surface_id,
 		    (unsigned long long)fence_value,
 		    (unsigned long long)diagnostic_sequence);
@@ -409,6 +424,8 @@ get_framebuffer(cnc_conn_t c, int req_id, int argc, char *argv[], void *param)
 	    "\"active\": %s, "
 	    "\"width\": %d, "
 	    "\"height\": %d, "
+	    "\"source_width\": %u, "
+	    "\"source_height\": %u, "
 	    "\"format\": %u, "
 	    "\"handle_type\": %u, "
 	    "\"surface_id\": %llu, "
@@ -438,7 +455,8 @@ get_framebuffer(cnc_conn_t c, int req_id, int argc, char *argv[], void *param)
 	    console.hdpi ? "true" : "false",
 	    console.relative_event_cb ? "true" : "false",
 	    console.display_surface_active ? "true" : "false", console.w,
-	    console.h, console.display_surface_format,
+	    console.h, console.display_surface_source_width,
+	    console.display_surface_source_height, console.display_surface_format,
 	    console.display_surface_handle_type,
 	    (unsigned long long)console.display_surface_id,
 	    (unsigned long long)console.display_surface_fence_value, console.w,

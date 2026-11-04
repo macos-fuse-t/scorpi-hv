@@ -281,7 +281,8 @@ virtio_vhost_transport_query_features(int fd, uint64_t *features)
 
 	vhost_user_msg_init(&request, SCORPI_VHOST_MSG_HELLO,
 	    sizeof(request.payload.hello));
-	request.payload.hello.frontend_features = 0;
+	request.payload.hello.frontend_features =
+	    SCORPI_VHOST_FRONTEND_FEATURE_DISPLAY_VIEWPORT;
 	if (virtio_vhost_transport_send_request(NULL, fd, &request, &reply) !=
 	    0)
 		return (-1);

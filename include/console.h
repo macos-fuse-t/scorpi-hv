@@ -64,6 +64,9 @@ void console_set_scanout(bool scanout_active, int w, int h, int sride,
 void console_set_display_surface(bool active, int w, int h, uint32_t format,
     uint32_t handle_type, uint64_t surface_id, uint64_t fence_value,
     uint64_t diagnostic_sequence);
+void console_set_display_surface_viewport(bool active, int w, int h, uint32_t format,
+    uint32_t handle_type, uint64_t surface_id, uint64_t fence_value,
+    uint64_t diagnostic_sequence, uint32_t source_width, uint32_t source_height);
 
 void console_update_scanout_rect(int x, int y, int w, int h);
 

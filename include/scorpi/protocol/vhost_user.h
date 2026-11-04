@@ -21,6 +21,7 @@
 #define SCORPI_VHOST_MAX_QUEUES SCORPI_VIRTIO_VHOST_MAX_QUEUES
 #define SCORPI_VHOST_MAX_CONFIG_SIZE	256
 #define SCORPI_VHOST_SCANOUT_NAME_MAX	31
+#define SCORPI_VHOST_FRONTEND_FEATURE_DISPLAY_VIEWPORT (1ull << 0)
 
 enum scorpi_vhost_msg_type {
 	SCORPI_VHOST_MSG_NONE = 0,
@@ -139,6 +140,8 @@ struct scorpi_vhost_display_surface {
 	uint32_t reserved2;
 	uint64_t surface_id;
 	uint64_t fence_value;
+	uint32_t source_width;
+	uint32_t source_height;
 };
 
 struct scorpi_vhost_dirty_rect {

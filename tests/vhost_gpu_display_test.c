@@ -8,6 +8,8 @@
 uuid_t vm_uuid;
 int raw_stdio;
 static bool surface_active;
+static uint32_t last_source_width, last_source_height;
+static int last_output_width, last_output_height;
 static char events[64];
 static unsigned event_count;
 static bool fail_reset, supersede_reset;
@@ -44,6 +46,23 @@ static void record(char event)
 	events[event_count++] = event;
 }
 
+void console_set_hardware_mouse(bool enabled)
+{
+	(void)enabled; assert(false);
+}
+
+void console_move_cursor(int x, int y)
+{
+	(void)x; (void)y; assert(false);
+}
+
+void console_set_mouse_scanout(bool active, int w, int h, int stride,
+    uint32_t format, int hot_x, int hot_y, const char *name)
+{
+	(void)active; (void)w; (void)h; (void)stride; (void)format;
+	(void)hot_x; (void)hot_y; (void)name; assert(false);
+}
+
 void console_set_display_surface(bool active, int w, int h, uint32_t format,
     uint32_t handle_type, uint64_t id, uint64_t fence, uint64_t sequence)
 {
@@ -51,6 +70,17 @@ void console_set_display_surface(bool active, int w, int h, uint32_t format,
 	(void)id; (void)fence; (void)sequence;
 	surface_active = active;
 	record(active ? 'I' : 'U');
+}
+
+void console_set_display_surface_viewport(bool active, int w, int h, uint32_t format,
+    uint32_t handle_type, uint64_t id, uint64_t fence, uint64_t sequence,
+    uint32_t source_width, uint32_t source_height)
+{
+	last_source_width = source_width;
+	last_source_height = source_height;
+	last_output_width = w;
+	last_output_height = h;
+	console_set_display_surface(active, w, h, format, handle_type, id, fence, sequence);
 }
 
 void console_set_scanout(bool active, int w, int h, int stride,
@@ -188,6 +218,26 @@ int main(void)
 	pci_vhost_apply_renderer_display_surface(&sc, &surface);
 	for (unsigned i = 0; i < sizeof(firmware_pixels); i++)
 		assert(firmware_pixels[i] == 0);
+	/* Logical scanout dimensions must not follow an application's crop. */
+	struct scorpi_vhost_msg message = {0};
+	message.header.request = SCORPI_VHOST_MSG_DISPLAY_SURFACE;
+	message.header.size = sizeof(message.payload.display_surface);
+	surface.flags = SCORPI_VHOST_DISPLAY_SURFACE_F_ENABLED;
+	surface.width = 1024; surface.height = 768;
+	surface.source_width = 128; surface.source_height = 96;
+	message.payload.display_surface = surface;
+	pci_vhost_backend_event(&sc, &message);
+	assert(last_output_width == 1024 && last_output_height == 768);
+	assert(last_source_width == 128 && last_source_height == 96);
+	/* Legacy messages never inherit bytes beyond their frozen prefix. */
+	message.header.size = offsetof(struct scorpi_vhost_display_surface, source_width);
+	pci_vhost_backend_event(&sc, &message);
+	assert(last_output_width == 1024 && last_output_height == 768);
+	assert(last_source_width == 0 && last_source_height == 0);
+	before = event_count;
+	message.header.size++;
+	pci_vhost_backend_event(&sc, &message);
+	assert(event_count == before);
 	pthread_mutex_destroy(&sc.vsc_mtx);
 	close(sc.reset_fds[0]);
 	close(sc.reset_fds[1]);
