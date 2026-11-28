@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "virtio_vhost.h"
+#include "virtio_gpu_power.h"
 
 /*
  * Scorpi vhost transport.
@@ -50,6 +51,16 @@ enum scorpi_vhost_msg_type {
 	SCORPI_VHOST_MSG_DISPLAY_SURFACE = 23,
 	SCORPI_VHOST_MSG_RESET_QUEUE = 24,
 	SCORPI_VHOST_MSG_QUEUE_RESET_DONE = 25,
+	SCORPI_VHOST_MSG_GPU_POWER = 26,
+	SCORPI_VHOST_MSG_GPU_POWER_DONE = 27,
+};
+
+struct scorpi_vhost_gpu_power {
+	uint64_t serial;
+	uint32_t command;
+	uint32_t cookie;
+	uint32_t status;
+	uint32_t reserved;
 };
 
 struct scorpi_vhost_header {
@@ -178,6 +189,7 @@ struct scorpi_vhost_cursor {
 struct scorpi_vhost_msg {
 	struct scorpi_vhost_header header;
 	union {
+		struct scorpi_vhost_gpu_power gpu_power;
 		struct scorpi_vhost_queue_reset queue_reset;
 		uint64_t u64;
 		struct scorpi_vhost_hello hello;

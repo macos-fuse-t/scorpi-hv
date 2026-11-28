@@ -15,6 +15,18 @@ static unsigned event_count;
 static bool fail_reset, supersede_reset;
 static struct pci_vhost_softc *reset_device;
 static unsigned resets;
+static struct scorpi_vhost_gpu_power last_power;
+static unsigned power_requests;
+
+int virtio_vhost_transport_request_gpu_power(const char *id,
+    const struct scorpi_vhost_gpu_power *power)
+{
+    (void)id;
+    assert(pthread_mutex_trylock(&reset_device->vsc_mtx) == 0);
+    pthread_mutex_unlock(&reset_device->vsc_mtx);
+    last_power = *power; ++power_requests;
+    return 0;
+}
 
 int virtio_vhost_transport_reset_device(const char *backend_id,
     uint32_t generation)
@@ -238,6 +250,62 @@ int main(void)
 	message.header.size++;
 	pci_vhost_backend_event(&sc, &message);
 	assert(event_count == before);
+
+	/* S4 firmware reset must retain the live kernel/user queue contexts.
+	 * A matching resume reuses them; a fresh driver explicitly discards them. */
+	sc.vsc_consts.vc_hv_caps |= 1ULL << SCORPI_GPU_POWER_FEATURE_BIT;
+	sc.vsc_vs.vs_negotiated_caps |= 1ULL << SCORPI_GPU_POWER_FEATURE_BIT;
+	sc.vsc_vs.vs_status = 0x0f;
+	sc.vsc_consts.vc_nvq = sc.vhost.queue_count = VHOST_GPU_QUEUE_CAPACITY;
+	sc.queues[0].vq_enabled = sc.queues[67].vq_enabled = 1;
+	sc.queues[0].vq_desc_gpa = 0x100000;
+	sc.queues[67].vq_desc_gpa = 0x800000;
+	sc.queues[0].vq_last_avail = 123;
+	sc.queues[67].vq_last_avail = 456;
+	const unsigned old_resets = resets;
+	const uint32_t old_generation = sc.vhost.reset_generation;
+	pci_vhost_cfgwrite(&sc, SCORPI_GPU_POWER_COOKIE_OFFSET, 4, 37);
+	pci_vhost_cfgwrite(&sc, SCORPI_GPU_POWER_COMMAND_OFFSET, 4, SCORPI_GPU_POWER_SAVE);
+	assert(sc.power_status == SCORPI_GPU_POWER_SAVING);
+	pci_vhost_send_queue_resets(sc.reset_fds[0], EVF_READ, &sc);
+	assert(power_requests == 1 && last_power.cookie == 37 &&
+	    last_power.command == SCORPI_GPU_POWER_SAVE);
+	message.header.request = SCORPI_VHOST_MSG_GPU_POWER_DONE;
+	message.header.size = sizeof(message.payload.gpu_power);
+	message.payload.gpu_power = last_power;
+	message.payload.gpu_power.status = SCORPI_GPU_POWER_SAVED;
+	message.payload.gpu_power.cookie++;
+	pci_vhost_backend_event(&sc, &message);
+	assert(sc.power_status == SCORPI_GPU_POWER_SAVING); // stale ACK cannot freeze us.
+	message.payload.gpu_power.cookie--;
+	message.payload.gpu_power.serial++;
+	pci_vhost_backend_event(&sc, &message);
+	assert(sc.power_status == SCORPI_GPU_POWER_SAVING);
+	message.payload.gpu_power.serial--;
+	pci_vhost_backend_event(&sc, &message);
+	assert(sc.power_status == SCORPI_GPU_POWER_SAVED);
+	vi_pci_reset(&pi);
+	vi_pci_reset(&pi); // Firmware may reset more than once.
+	assert(!sc.device_reset_pending && resets == old_resets);
+	assert(sc.vhost.reset_generation == old_generation);
+	assert(sc.queues[0].vq_enabled && sc.queues[67].vq_enabled);
+	assert(sc.queues[0].vq_desc_gpa == 0x100000 && sc.queues[67].vq_desc_gpa == 0x800000);
+	assert(sc.queues[0].vq_last_avail == 123 && sc.queues[67].vq_last_avail == 456);
+	assert(pci_vhost_barread(&pi, VHOST_GPU_MODERN_BAR, VIRTIO_PCI_COMMON_STATUS, 1) == 0);
+	pci_vhost_barwrite(&pi, VHOST_GPU_MODERN_BAR, VIRTIO_PCI_COMMON_STATUS, 1, 0);
+	assert(sc.power_status == SCORPI_GPU_POWER_SAVED && !sc.device_reset_pending);
+	pci_vhost_cfgwrite(&sc, SCORPI_GPU_POWER_COMMAND_OFFSET, 4, SCORPI_GPU_POWER_RESTORE);
+	pci_vhost_send_queue_resets(sc.reset_fds[0], EVF_READ, &sc);
+	message.payload.gpu_power = last_power;
+	message.payload.gpu_power.status = SCORPI_GPU_POWER_ACTIVE;
+	pci_vhost_backend_event(&sc, &message);
+	assert(sc.power_status == SCORPI_GPU_POWER_ACTIVE && sc.vsc_vs.vs_status == 0x0f);
+	assert(sc.queues[67].vq_last_avail == 456 && resets == old_resets);
+	pci_vhost_cfgwrite(&sc, SCORPI_GPU_POWER_COMMAND_OFFSET, 4, SCORPI_GPU_POWER_DISCARD);
+	assert(sc.power_status == SCORPI_GPU_POWER_ACTIVE && sc.device_reset_pending);
+	assert(!sc.queues[0].vq_enabled && !sc.queues[67].vq_enabled);
+	pci_vhost_send_queue_resets(sc.reset_fds[0], EVF_READ, &sc);
+	assert(resets == old_resets + 1);
 	pthread_mutex_destroy(&sc.vsc_mtx);
 	close(sc.reset_fds[0]);
 	close(sc.reset_fds[1]);

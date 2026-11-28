@@ -93,6 +93,12 @@ struct pci_vhost_softc {
 	int reset_fds[2];
 	struct mevent *reset_event;
 	bool device_reset_pending;
+	/* S4 retains the live rings and renderer registries. Firmware uses the
+	 * independent legacy framebuffer until the matching kernel resumes. */
+	uint32_t power_cookie, power_command, power_status;
+	uint64_t power_serial;
+	uint8_t power_saved_status;
+	bool power_send;
 	uint64_t next_queue_reset;
 	struct scorpi_vhost_queue_reset queue_resets[VHOST_GPU_QUEUE_CAPACITY];
 	bool queue_reset_send[VHOST_GPU_QUEUE_CAPACITY];
@@ -184,7 +190,7 @@ pci_vhost_set_effective_resolution(struct pci_vhost_softc *sc)
 static struct virtio_consts vhost_consts = {
 	.vc_name = "virtio-gpu-vhost",
 	.vc_nvq = VHOST_GPU_QUEUE_COUNT,
-	.vc_cfgsize = sizeof(struct virtio_gpu_config),
+	.vc_cfgsize = SCORPI_GPU_POWER_CONFIG_OFFSET + SCORPI_GPU_POWER_CONFIG_SIZE,
 	.vc_reset = pci_vhost_reset,
 	.vc_qnotify = pci_vhost_queue_notify,
 	.vc_cfgread = pci_vhost_cfgread,
@@ -228,6 +234,7 @@ pci_vhost_device_features(void *opaque, uint64_t device_features)
 	}
 	sc->vsc_consts.vc_hv_caps = VHOST_GPU_TRANSPORT_FEATURES |
 	    (device_features & (VHOST_GPU_DEVICE_FEATURES |
+	        (1ULL << SCORPI_GPU_POWER_FEATURE_BIT) |
 	        (1ULL << VIRTIO_GPU_F_SCORPI_USER_SUBMISSION) |
 	        (1ULL << VIRTIO_GPU_F_SCORPI_HOST_CURSOR) |
 	        (1ULL << VHOST_GPU_F_RING_RESET)));
@@ -259,6 +266,24 @@ pci_vhost_backend_event(void *opaque, const struct scorpi_vhost_msg *msg)
 
 	pthread_mutex_lock(&sc->vsc_mtx);
 	switch (msg->header.request) {
+	case SCORPI_VHOST_MSG_GPU_POWER_DONE: {
+		const struct scorpi_vhost_gpu_power *power = &msg->payload.gpu_power;
+		if (msg->header.size != sizeof(*power) || power->reserved ||
+		    power->serial != sc->power_serial ||
+		    power->cookie != sc->power_cookie ||
+		    power->command != sc->power_command)
+			break;
+		if (power->status == SCORPI_GPU_POWER_SAVED &&
+		    sc->power_status == SCORPI_GPU_POWER_SAVING)
+			sc->power_status = SCORPI_GPU_POWER_SAVED;
+		else if (power->status == SCORPI_GPU_POWER_ACTIVE &&
+		    sc->power_status == SCORPI_GPU_POWER_RESTORING) {
+			sc->power_status = SCORPI_GPU_POWER_ACTIVE;
+			sc->vsc_vs.vs_status = sc->power_saved_status;
+		} else if (power->status == SCORPI_GPU_POWER_FAILED)
+			sc->power_status = SCORPI_GPU_POWER_FAILED;
+		break;
+	}
 	case SCORPI_VHOST_MSG_QUEUE_RESET_DONE: {
 		const struct scorpi_vhost_queue_reset *reset = &msg->payload.queue_reset;
 		if (msg->header.size != sizeof(*reset) ||
@@ -644,6 +669,15 @@ pci_vhost_barread(struct pci_devinst *pi, int baridx, uint64_t offset, int size)
 	case SCORPI_GPU_USER_NOTIFY_BAR:
 		return (0);
 	case VHOST_GPU_MODERN_BAR:
+		/* A boot-time virtio driver must not take over the retained kernel
+		 * queues. Expose an uninitialized device until RESTORE or DISCARD;
+		 * the power registers remain accessible without queue negotiation. */
+		if (offset < 4 * 64) {
+			pthread_mutex_lock(&sc->vsc_mtx);
+			const bool held = sc->power_status != SCORPI_GPU_POWER_ACTIVE;
+			pthread_mutex_unlock(&sc->vsc_mtx);
+			if (held) return 0;
+		}
 		if (offset >= sizeof(struct virtio_pci_common_cfg) && offset < 64) {
 			uint32_t extension = 0;
 			uint64_t value = 0;
@@ -686,6 +720,10 @@ pci_vhost_barwrite(struct pci_devinst *pi, int baridx, uint64_t offset,
 		if (!scorpi_gpu_user_notify_queue(offset, (unsigned)size, &queue))
 			break;
 		pthread_mutex_lock(&sc->vsc_mtx);
+		if (sc->power_status != SCORPI_GPU_POWER_ACTIVE) {
+			pthread_mutex_unlock(&sc->vsc_mtx);
+			break;
+		}
 		const uint8_t status_mask = VIRTIO_CONFIG_STATUS_DRIVER_OK |
 		    VIRTIO_CONFIG_S_NEEDS_RESET | VIRTIO_CONFIG_STATUS_FAILED;
 		if ((sc->vsc_vs.vs_negotiated_caps &
@@ -701,6 +739,10 @@ pci_vhost_barwrite(struct pci_devinst *pi, int baridx, uint64_t offset,
 	}
 	case VHOST_GPU_MODERN_BAR: {
 		pthread_mutex_lock(&sc->vsc_mtx);
+		if (sc->power_status != SCORPI_GPU_POWER_ACTIVE && offset < 4 * 64) {
+			pthread_mutex_unlock(&sc->vsc_mtx);
+			break;
+		}
 		const uint32_t i = sc->vsc_vs.vs_curq;
 		if (offset == VHOST_GPU_COMMON_Q_RESET) {
 			if (size == 2 && value == 1 && i < sc->vhost.queue_count &&
@@ -814,6 +856,16 @@ static void
 pci_vhost_reset(void *vsc)
 {
 	struct pci_vhost_softc *sc = vsc;
+	if (sc->power_status == SCORPI_GPU_POWER_SAVED) {
+		/* vi_pci_reset cleared status before invoking us. Retain all other
+		 * negotiated state, ring indices, DMA mappings and backend objects. */
+		sc->vsc_vs.vs_status = sc->power_saved_status;
+		sc->renderer_scanout_active = false;
+		sc->renderer_surface_active = false;
+		console_set_display_surface(false, 0, 0, 0, 0, 0, 0, 0);
+		pci_vhost_set_legacy_scanout(sc);
+		return;
+	}
 
 	memset(sc->vhost.queue_resetting, 0, sizeof(sc->vhost.queue_resetting));
 	memset(sc->queue_resets, 0, sizeof(sc->queue_resets));
@@ -849,6 +901,18 @@ pci_vhost_cfgread(void *vsc, int offset, int size, uint32_t *retval)
 {
 	struct pci_vhost_softc *sc = vsc;
 	uint32_t value = 0;
+	if (offset >= SCORPI_GPU_POWER_CONFIG_OFFSET && size == 4 && !(offset & 3) &&
+	    offset < SCORPI_GPU_POWER_CONFIG_OFFSET + SCORPI_GPU_POWER_CONFIG_SIZE) {
+		const bool supported = !!(sc->vsc_consts.vc_hv_caps &
+		    (1ULL << SCORPI_GPU_POWER_FEATURE_BIT));
+		switch (offset) {
+		case SCORPI_GPU_POWER_MAGIC_OFFSET: value = supported ? SCORPI_GPU_POWER_MAGIC : 0; break;
+		case SCORPI_GPU_POWER_COOKIE_OFFSET: value = sc->power_cookie; break;
+		case SCORPI_GPU_POWER_STATUS_OFFSET: value = sc->power_status; break;
+		}
+		*retval = value;
+		return 0;
+	}
 
 	if (offset < 0 || size <= 0 || size > (int)sizeof(value) ||
 	    (size_t)offset + (size_t)size > sizeof(sc->gpu_config))
@@ -873,6 +937,43 @@ static int
 pci_vhost_cfgwrite(void *vsc, int offset, int size, uint32_t value)
 {
 	struct pci_vhost_softc *sc = vsc;
+	if (size == 4 && (sc->vsc_consts.vc_hv_caps &
+	    (1ULL << SCORPI_GPU_POWER_FEATURE_BIT))) {
+		if (offset == SCORPI_GPU_POWER_COOKIE_OFFSET &&
+		    sc->power_status == SCORPI_GPU_POWER_ACTIVE) {
+			sc->power_cookie = value;
+			return 0;
+		}
+		if (offset == SCORPI_GPU_POWER_COMMAND_OFFSET) {
+			if (sc->power_serial == UINT64_MAX) return EOVERFLOW;
+			if (value == SCORPI_GPU_POWER_DISCARD) {
+				/* Reuse the normal reset join. Status stays NEEDS_RESET until
+				 * the renderer has released every old guest-memory reader. */
+				++sc->power_serial;
+				sc->power_command = value;
+				sc->power_send = false;
+				sc->power_status = SCORPI_GPU_POWER_ACTIVE;
+				pci_vhost_reset(sc);
+				return 0;
+			}
+			if (value == SCORPI_GPU_POWER_SAVE && sc->power_cookie &&
+			    sc->power_status == SCORPI_GPU_POWER_ACTIVE &&
+			    !sc->device_reset_pending &&
+			    (sc->vsc_vs.vs_negotiated_caps & (1ULL << SCORPI_GPU_POWER_FEATURE_BIT)) &&
+			    (sc->vsc_vs.vs_status & VIRTIO_CONFIG_STATUS_DRIVER_OK)) {
+				sc->power_saved_status = sc->vsc_vs.vs_status;
+				sc->power_status = SCORPI_GPU_POWER_SAVING;
+			} else if (value == SCORPI_GPU_POWER_RESTORE &&
+			    sc->power_status == SCORPI_GPU_POWER_SAVED) {
+				sc->power_status = SCORPI_GPU_POWER_RESTORING;
+			} else return 0;
+			sc->power_command = value;
+			++sc->power_serial;
+			sc->power_send = true;
+			pci_vhost_wake_reset(sc);
+			return 0;
+		}
+	}
 
 	if (offset == 4 && size == 4) {
 		sc->gpu_config.events_read &= ~value;
@@ -885,6 +986,7 @@ static void
 pci_vhost_interrupt_config(struct pci_vhost_softc *sc)
 {
 	uint16_t msix_idx;
+	if (sc->power_status != SCORPI_GPU_POWER_ACTIVE) return;
 
 	msix_idx = sc->vsc_vs.vs_msix_cfg_idx;
 	if (msix_idx == VIRTIO_MSI_NO_VECTOR)
@@ -1006,7 +1108,19 @@ pci_vhost_send_queue_resets(int fd, enum ev_type type, void *opaque)
 	pthread_mutex_lock(&sc->vsc_mtx);
 	const bool reset = sc->device_reset_pending;
 	const uint32_t generation = sc->vhost.reset_generation;
+	const bool send_power = sc->power_send;
+	const struct scorpi_vhost_gpu_power power = {
+	    .serial = sc->power_serial,
+	    .command = sc->power_command, .cookie = sc->power_cookie };
+	sc->power_send = false;
 	pthread_mutex_unlock(&sc->vsc_mtx);
+	if (send_power && virtio_vhost_transport_request_gpu_power(
+	    sc->vhost.backend_id, &power) != 0) {
+		pthread_mutex_lock(&sc->vsc_mtx);
+		if (sc->power_command == power.command && sc->power_cookie == power.cookie)
+			sc->power_status = SCORPI_GPU_POWER_FAILED;
+		pthread_mutex_unlock(&sc->vsc_mtx);
+	}
 	if (reset) {
 		const int rc = virtio_vhost_transport_reset_device(
 		    sc->vhost.backend_id, generation);

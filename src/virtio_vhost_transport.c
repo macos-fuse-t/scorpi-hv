@@ -914,7 +914,8 @@ virtio_vhost_transport_connect_backend(const char *backend_id,
 	backend->pending_events_tail = NULL;
 	backend->fd = fd;
 	/* Lifecycle ACKs must also arrive when all virtqueue call FDs are closed. */
-	if (device_features & (1ULL << 40)) {
+	if (device_features & ((1ULL << 40) |
+	    (1ULL << SCORPI_GPU_POWER_FEATURE_BIT))) {
 		backend->control_event = mevent_add(fd, EVF_READ,
 		    virtio_vhost_transport_control_event, backend);
 		if (!backend->control_event) {
@@ -1317,6 +1318,32 @@ virtio_vhost_transport_notify_display_hint(const char *backend_id,
 	if (fd >= 0)
 		close(fd);
 	return (rc);
+}
+
+int
+virtio_vhost_transport_request_gpu_power(const char *backend_id,
+    const struct scorpi_vhost_gpu_power *power)
+{
+	if (!backend_id || !power) return -1;
+	pthread_mutex_lock(&backends_lock);
+	struct virtio_vhost_transport *backend =
+	    virtio_vhost_transport_find_locked(backend_id);
+	pthread_mutex_unlock(&backends_lock);
+	if (!backend) return -1;
+	pthread_mutex_lock(&backend->io_mtx);
+	pthread_mutex_lock(&backends_lock);
+	const int fd = backend->connected && backend->fd >= 0 &&
+	    (backend->device_features & (1ULL << SCORPI_GPU_POWER_FEATURE_BIT)) ?
+	    dup(backend->fd) : -1;
+	pthread_mutex_unlock(&backends_lock);
+	struct scorpi_vhost_msg msg;
+	vhost_user_msg_init(&msg, SCORPI_VHOST_MSG_GPU_POWER, sizeof(*power));
+	msg.payload.gpu_power = *power;
+	const int rc = fd >= 0 && vhost_user_send_msg(fd, &msg, NULL, 0) >= 0 ? 0 : -1;
+	if (fd >= 0) close(fd);
+	pthread_mutex_unlock(&backend->io_mtx);
+	virtio_vhost_transport_dispatch_events(backend);
+	return rc;
 }
 
 int

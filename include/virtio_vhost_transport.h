@@ -38,5 +38,7 @@ int virtio_vhost_transport_notify_queue_kick(const char *backend_id,
  * thread without the device mutex; ACK arrives as QUEUE_RESET_DONE. */
 int virtio_vhost_transport_request_queue_reset(const char *backend_id,
     const struct scorpi_vhost_queue_reset *reset);
+int virtio_vhost_transport_request_gpu_power(const char *backend_id,
+    const struct scorpi_vhost_gpu_power *power);
 int virtio_vhost_transport_notify_display_hint(const char *backend_id,
     uint32_t width, uint32_t height, bool hdpi);
