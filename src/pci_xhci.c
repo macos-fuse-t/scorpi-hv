@@ -46,6 +46,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "usb.h"
@@ -56,6 +57,7 @@
 #include "bhyverun.h"
 #include "config.h"
 #include "debug.h"
+#include "mevent.h"
 #include "pci_emul.h"
 #include "pci_xhci.h"
 #ifdef BHYVE_SNAPSHOT
@@ -89,6 +91,11 @@ static int xhci_debug = 0;
 #define XHCI_DOORBELL_MAX   256
 
 #define XHCI_STREAMS_MAX    1 /* 4-15 in XHCI spec */
+
+#define XHCI_EP_ISOCH_OUT   1
+#define XHCI_EP_ISOCH_IN    5
+#define XHCI_MFINDEX_MASK   0x3fff
+#define XHCI_ISOCH_BUDGET   8 /* max TDs per endpoint per tick */
 
 /* caplength and hci-version registers */
 #define XHCI_SET_CAPLEN(x)     ((x) & 0xFF)
@@ -196,6 +203,7 @@ struct pci_xhci_dev_ep {
 #define ep_sctx_trbs _ep_trb_rings._epu_sctx_trbs
 
 	struct usb_data_xfer *ep_xfer; /* transfer chain */
+	uint64_t ep_iso_next;         /* next service microframe, 0 if idle */
 };
 
 /* device context base address array: maps slot->device context */
@@ -288,6 +296,8 @@ struct pci_xhci_softc {
 
 	struct pci_xhci_opregs opregs;
 	struct pci_xhci_rtsregs rtsregs;
+	uint64_t mf_epoch;
+	struct mevent *iso_timer;
 
 	struct pci_xhci_portregs *portregs;
 	struct pci_xhci_dev_emu **devices; /* XHCI[port] = device */
@@ -364,6 +374,33 @@ static void pci_xhci_update_ep_ring(struct pci_xhci_softc *sc,
     int ccs);
 static int pci_xhci_validate_slot(uint32_t slot);
 
+static uint64_t
+pci_xhci_mf_now(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return ((uint64_t)now.tv_sec * 8000 + now.tv_nsec / 125000);
+}
+
+static uint32_t
+pci_xhci_mfindex(struct pci_xhci_softc *sc, uint64_t now)
+{
+	uint64_t index = sc->rtsregs.mfindex;
+
+	if (!XHCI_HALTED(sc))
+		index += now - sc->mf_epoch;
+	return (index & XHCI_MFINDEX_MASK);
+}
+
+static bool
+pci_xhci_is_isoch(const struct xhci_endp_ctx *ctx)
+{
+	unsigned type = XHCI_EPCTX_1_EPTYPE_GET(ctx->dwEpCtx1);
+
+	return (type == XHCI_EP_ISOCH_OUT || type == XHCI_EP_ISOCH_IN);
+}
+
 static void
 pci_xhci_set_evtrb(struct xhci_trb *evtrb, uint64_t port, uint32_t errcode,
     uint32_t evtype)
@@ -382,6 +419,10 @@ pci_xhci_reset(struct pci_xhci_softc *sc)
 	sc->rtsregs.er_enq_idx = 0;
 	sc->rtsregs.er_events_cnt = 0;
 	sc->rtsregs.event_pcs = 1;
+	sc->rtsregs.mfindex = 0;
+	sc->mf_epoch = pci_xhci_mf_now();
+	if (sc->iso_timer != NULL)
+		mevent_disable(sc->iso_timer);
 
 	for (i = 1; i <= XHCI_MAX_SLOTS; i++) {
 		pci_xhci_reset_slot(sc, i);
@@ -396,6 +437,11 @@ pci_xhci_usbcmd_write(struct pci_xhci_softc *sc, uint32_t cmd)
 
 	if (cmd & XHCI_CMD_RS) {
 		do_intr = (sc->opregs.usbcmd & XHCI_CMD_RS) == 0;
+		if (do_intr) {
+			sc->mf_epoch = pci_xhci_mf_now();
+			if (sc->iso_timer != NULL)
+				mevent_enable(sc->iso_timer);
+		}
 
 		sc->opregs.usbcmd |= XHCI_CMD_RS;
 		sc->opregs.usbsts &= ~XHCI_STS_HCH;
@@ -435,6 +481,9 @@ pci_xhci_usbcmd_write(struct pci_xhci_softc *sc, uint32_t cmd)
 					break;
 			}
 	} else {
+		sc->rtsregs.mfindex = pci_xhci_mfindex(sc, pci_xhci_mf_now());
+		if (sc->iso_timer != NULL)
+			mevent_disable(sc->iso_timer);
 		sc->opregs.usbcmd &= ~XHCI_CMD_RS;
 		sc->opregs.usbsts |= XHCI_STS_HCH;
 		sc->opregs.usbsts &= ~XHCI_STS_PCD;
@@ -748,6 +797,8 @@ pci_xhci_reset_slot(struct pci_xhci_softc *sc, int slot)
 	if (!dev) {
 		DPRINTF(("xhci reset unassigned slot (%d)?", slot));
 	} else {
+		if (dev->dev_ctx != NULL && dev->dev_ue->ue_stop != NULL)
+			dev->dev_ue->ue_stop(dev->dev_sc);
 		for (i = 1; i < XHCI_MAX_ENDPOINTS; i++)
 			pci_xhci_reset_ep_state(dev, i);
 		dev->dev_ctx = NULL;
@@ -762,7 +813,7 @@ pci_xhci_insert_event(struct pci_xhci_softc *sc, struct xhci_trb *evtrb,
 {
 	struct pci_xhci_rtsregs *rts;
 	uint64_t erdp;
-	int erdp_idx;
+	int erdp_idx __unused;
 	int err;
 	struct xhci_trb *evtrbptr;
 
@@ -947,6 +998,9 @@ pci_xhci_cmd_reset_device(struct pci_xhci_softc *sc, uint32_t slot)
 			cmderr = XHCI_TRB_ERROR_PARAMETER;
 			goto done;
 		}
+
+		if (dev->dev_ue->ue_reset != NULL)
+			dev->dev_ue->ue_reset(dev->dev_sc);
 
 		/* slot state */
 		dev_ctx->ctx_slot.dwSctx3 = FIELD_REPLACE(
@@ -1235,6 +1289,7 @@ pci_xhci_cmd_reset_ep(struct pci_xhci_softc *sc, uint32_t slot,
 	}
 
 	devep = &dev->eps[epid];
+	devep->ep_iso_next = 0;
 	if (devep->ep_xfer != NULL)
 		USB_DATA_XFER_RESET(devep->ep_xfer);
 
@@ -1386,19 +1441,18 @@ pci_xhci_cmd_eval_ctx(struct pci_xhci_softc *sc, uint32_t slot,
     struct xhci_trb *trb)
 {
 	struct xhci_input_dev_ctx *input_ctx;
-	struct xhci_slot_ctx *islot_ctx;
 	struct xhci_dev_ctx *dev_ctx;
 	struct xhci_endp_ctx *ep0_ctx;
 	uint32_t cmderr;
 
 	input_ctx = XHCI_GADDR(sc, trb->qwTrb0 & ~0xFUL);
-	islot_ctx = &input_ctx->ctx_slot;
 	ep0_ctx = &input_ctx->ctx_ep[1];
 
 	DPRINTF(("pci_xhci: eval ctx, input ctl: D 0x%08x A 0x%08x,",
 	    input_ctx->ctx_input.dwInCtx0, input_ctx->ctx_input.dwInCtx1));
-	DPRINTF(("          slot %08x %08x %08x %08x", islot_ctx->dwSctx0,
-	    islot_ctx->dwSctx1, islot_ctx->dwSctx2, islot_ctx->dwSctx3));
+	DPRINTF(("          slot %08x %08x %08x %08x",
+	    input_ctx->ctx_slot.dwSctx0, input_ctx->ctx_slot.dwSctx1,
+	    input_ctx->ctx_slot.dwSctx2, input_ctx->ctx_slot.dwSctx3));
 	DPRINTF(("          ep0  %08x %08x %016llx %08x", ep0_ctx->dwEpCtx0,
 	    ep0_ctx->dwEpCtx1, ep0_ctx->qwEpCtx2, ep0_ctx->dwEpCtx4));
 
@@ -1594,15 +1648,15 @@ pci_xhci_complete_commands(struct pci_xhci_softc *sc)
 static void
 pci_xhci_dump_trb(struct xhci_trb *trb)
 {
-	static const char *trbtypes[] = { "RESERVED", "NORMAL", "SETUP_STAGE",
-		"DATA_STAGE", "STATUS_STAGE", "ISOCH", "LINK", "EVENT_DATA",
+	static const char *const trbtypes[] __unused = {
+		"RESERVED", "NORMAL", "SETUP_STAGE", "DATA_STAGE",
+		"STATUS_STAGE", "ISOCH", "LINK", "EVENT_DATA",
 		"NOOP", "ENABLE_SLOT", "DISABLE_SLOT", "ADDRESS_DEVICE",
 		"CONFIGURE_EP", "EVALUATE_CTX", "RESET_EP", "STOP_EP",
 		"SET_TR_DEQUEUE", "RESET_DEVICE", "FORCE_EVENT", "NEGOTIATE_BW",
 		"SET_LATENCY_TOL", "GET_PORT_BW", "FORCE_HEADER", "NOOP_CMD" };
-	uint32_t type;
+	uint32_t type __unused = XHCI_TRB_3_TYPE_GET(trb->dwTrb3);
 
-	type = XHCI_TRB_3_TYPE_GET(trb->dwTrb3);
 	DPRINTF(("pci_xhci: trb[@%p] type x%02x %s 0:x%016llx 2:x%08x 3:x%08x",
 	    trb, type,
 	    type <= XHCI_TRB_TYPE_NOOP_CMD ? trbtypes[type] : "INVALID",
@@ -1802,6 +1856,7 @@ pci_xhci_handle_transfer(struct pci_xhci_softc *sc,
 	int do_intr, err;
 	int do_retry;
 	int trb_type;
+	bool is_isoch = pci_xhci_is_isoch(ep_ctx);
 
 	ep_ctx->dwEpCtx0 = FIELD_REPLACE(ep_ctx->dwEpCtx0,
 	    XHCI_ST_EPCTX_RUNNING, 0x7, 0);
@@ -1823,12 +1878,17 @@ retry:
 		trbflags = trb->dwTrb3;
 		trb_type = XHCI_TRB_3_TYPE_GET(trbflags);
 
-		if (trb_type != XHCI_TRB_TYPE_LINK &&
+		if ((is_isoch || trb_type != XHCI_TRB_TYPE_LINK) &&
 		    (trbflags & XHCI_TRB_3_CYCLE_BIT) !=
 			(ccs & XHCI_TRB_3_CYCLE_BIT)) {
 			DPRINTF(("Cycle-bit changed trbflags %x, ccs %x",
 			    trbflags & XHCI_TRB_3_CYCLE_BIT, ccs));
 			break;
+		}
+		if (xfer->ndata == USB_MAX_XFER_BLOCKS) {
+			USB_DATA_XFER_RESET(xfer);
+			err = XHCI_TRB_ERROR_TRB;
+			goto errout;
 		}
 
 		xfer_block = NULL;
@@ -1924,7 +1984,7 @@ retry:
 		}
 
 		/* handle current batch that requires interrupt on complete */
-		if ((trbflags & XHCI_TRB_3_IOC_BIT) &&
+		if (!is_isoch && (trbflags & XHCI_TRB_3_IOC_BIT) &&
 		    (trb_type != XHCI_TRB_TYPE_SETUP_STAGE)) {
 			DPRINTF(("pci_xhci: trb IOC bit set"));
 			if (epid == 1)
@@ -1985,6 +2045,103 @@ errout:
 }
 
 static void
+pci_xhci_isoch_service(struct pci_xhci_softc *sc, struct pci_xhci_dev_emu *dev,
+    uint32_t slot, uint32_t epid, uint64_t now)
+{
+	struct pci_xhci_dev_ep *ep = &dev->eps[epid];
+	struct xhci_endp_ctx *ctx = &dev->dev_ctx->ctx_ep[epid];
+	unsigned interval = XHCI_EPCTX_0_IVAL_GET(ctx->dwEpCtx0);
+	uint64_t period = 1U << MIN(interval, 15);
+	uint32_t mfindex = pci_xhci_mfindex(sc, now);
+
+	/* Bound the catch-up work after a delayed timer tick or VM pause. */
+	if (now >= XHCI_ISOCH_BUDGET * period)
+		ep->ep_iso_next = MAX(ep->ep_iso_next,
+		    now - (XHCI_ISOCH_BUDGET - 1) * period);
+	for (unsigned i = 0; i < XHCI_ISOCH_BUDGET &&
+	    ep->ep_iso_next <= now; i++) {
+		struct xhci_trb *trb = ep->ep_tr;
+		if (trb == NULL)
+			goto idle;
+		if (sc->rtsregs.erstba_p->dwEvrsTableSize <=
+		    sc->rtsregs.er_events_cnt + 1)
+			return;
+
+		uint32_t flags = trb->dwTrb3;
+		unsigned type = XHCI_TRB_3_TYPE_GET(flags);
+		uint64_t addr = ep->ep_ringaddr;
+		int ccs = ep->ep_ccs;
+		if ((flags & XHCI_TRB_3_CYCLE_BIT) != (uint32_t)ccs) {
+			/* Report the empty ring once before going off schedule. */
+			struct xhci_trb event = {
+				.qwTrb0 = addr,
+				.dwTrb2 = XHCI_TRB_2_ERROR_SET(epid & 1 ?
+				    XHCI_TRB_ERROR_RING_OVERRUN :
+				    XHCI_TRB_ERROR_RING_UNDERRUN),
+				.dwTrb3 = XHCI_TRB_3_TYPE_SET(XHCI_TRB_EVENT_TRANSFER) |
+				    XHCI_TRB_3_SLOT_SET(slot) | XHCI_TRB_3_EP_SET(epid),
+			};
+			pci_xhci_insert_event(sc, &event, 1);
+			goto idle;
+		}
+		if (type == XHCI_TRB_TYPE_LINK) {
+			pci_xhci_update_ep_ring(sc, dev, ep, ctx, 0,
+			    trb->qwTrb0, ccs ^ !!(flags & XHCI_TRB_3_TC_BIT));
+			continue;
+		}
+		if (type == XHCI_TRB_TYPE_RESERVED)
+			goto idle;
+		if (type == XHCI_TRB_TYPE_ISOCH &&
+		    !(flags & XHCI_TRB_3_ISO_SIA_BIT)) {
+			/* Frame IDs wrap every 2048 USB frames. */
+			unsigned delta = (XHCI_TRB_3_FRID_GET(flags) -
+			    (mfindex >> 3)) & 0x7ff;
+			if (delta > 0 && delta < 0x400) {
+				ep->ep_iso_next = now + delta * 8 - (mfindex & 7);
+				return;
+			}
+		}
+		pci_xhci_handle_transfer(sc, dev, ep, ctx, trb, slot, epid,
+		    addr, ccs, 0);
+		if (ep->ep_ringaddr == addr && ep->ep_ccs == ccs)
+			goto idle;
+		ep->ep_iso_next += period;
+	}
+	return;
+
+idle:
+	ep->ep_iso_next = 0;
+}
+
+static void
+pci_xhci_isoch_tick(int timer __unused, enum ev_type type __unused, void *arg)
+{
+	struct pci_xhci_softc *sc = arg;
+	bool pending = false;
+
+	DEV_LOCK(sc);
+	if (!XHCI_HALTED(sc) && sc->rtsregs.erstba_p != NULL) {
+		uint64_t now = pci_xhci_mf_now();
+		for (unsigned port = 1; port <= XHCI_MAX_DEVS; port++) {
+			struct pci_xhci_dev_emu *dev = XHCI_DEVINST_PTR(sc, port);
+			if (dev == NULL || dev->dev_ctx == NULL ||
+			    dev->hci.hci_address == 0)
+				continue;
+			for (unsigned epid = 2; epid < XHCI_MAX_ENDPOINTS; epid++) {
+				if (dev->eps[epid].ep_iso_next == 0)
+					continue;
+				pci_xhci_isoch_service(sc, dev, dev->hci.hci_address,
+				    epid, now);
+				pending |= dev->eps[epid].ep_iso_next != 0;
+			}
+		}
+	}
+	if (!pending)
+		mevent_disable(sc->iso_timer);
+	DEV_UNLOCK(sc);
+}
+
+static void
 pci_xhci_device_doorbell(struct pci_xhci_softc *sc, uint32_t slot,
     uint32_t epid, uint32_t streamid)
 {
@@ -2035,6 +2192,22 @@ pci_xhci_device_doorbell(struct pci_xhci_softc *sc, uint32_t slot,
 	/* handle pending transfers */
 	if (devep->ep_xfer == NULL) {
 		DPRINTF(("pci_xhci: doorbell for uninitialized ep %u", epid));
+		return;
+	}
+
+	if (pci_xhci_is_isoch(ep_ctx)) {
+		if (streamid != 0 || devep->ep_MaxPStreams != 0 ||
+		    devep->ep_iso_next != 0)
+			return;
+		if (sc->iso_timer == NULL)
+			sc->iso_timer = mevent_add_disabled(1, EVF_TIMER,
+			    pci_xhci_isoch_tick, sc);
+		if (sc->iso_timer == NULL) {
+			EPRINTLN("pci_xhci: cannot create isochronous timer");
+			return;
+		}
+		if (mevent_enable(sc->iso_timer) == 0)
+			devep->ep_iso_next = pci_xhci_mf_now();
 		return;
 	}
 
@@ -2516,7 +2689,7 @@ pci_xhci_rtsregs_read(struct pci_xhci_softc *sc, uint64_t offset)
 	value = 0;
 
 	if (offset == XHCI_MFINDEX) {
-		value = sc->rtsregs.mfindex;
+		value = pci_xhci_mfindex(sc, pci_xhci_mf_now());
 	} else if (offset >= 0x20) {
 		int item;
 		uint32_t *p;
@@ -2628,6 +2801,19 @@ pci_xhci_read(struct pci_devinst *pi, int baridx, uint64_t offset, int size)
 	return (value);
 }
 
+static uint32_t
+pci_xhci_port_speed(const struct usb_devemu *ue)
+{
+	static const uint8_t speeds[USB_SPEED_MAX] = {
+		[USB_SPEED_LOW] = XHCI_PS_SPEED_LOW,
+		[USB_SPEED_FULL] = XHCI_PS_SPEED_FULL,
+		[USB_SPEED_HIGH] = XHCI_PS_SPEED_HIGH,
+		[USB_SPEED_SUPER] = XHCI_PS_SPEED_SS,
+	};
+
+	return (XHCI_PS_SPEED_SET(speeds[ue->ue_usbspeed]));
+}
+
 static void
 pci_xhci_reset_port(struct pci_xhci_softc *sc, int portn, int warm)
 {
@@ -2644,8 +2830,7 @@ pci_xhci_reset_port(struct pci_xhci_softc *sc, int portn, int warm)
 	dev = XHCI_DEVINST_PTR(sc, portn);
 	if (dev) {
 		port->portsc &= ~(XHCI_PS_PLS_MASK | XHCI_PS_PR | XHCI_PS_PRC);
-		port->portsc |= XHCI_PS_PED |
-		    XHCI_PS_SPEED_SET(dev->dev_ue->ue_usbspeed);
+		port->portsc |= XHCI_PS_PED | pci_xhci_port_speed(dev->dev_ue);
 
 		if (warm && dev->dev_ue->ue_usbver == 3) {
 			port->portsc |= XHCI_PS_WRC;
@@ -2679,11 +2864,11 @@ pci_xhci_init_port(struct pci_xhci_softc *sc, int portn)
 
 		if (dev->dev_ue->ue_usbver == 2) {
 			port->portsc |= XHCI_PS_PLS_SET(UPS_PORT_LS_POLL) |
-			    XHCI_PS_SPEED_SET(dev->dev_ue->ue_usbspeed);
+			    pci_xhci_port_speed(dev->dev_ue);
 		} else {
 			port->portsc |= XHCI_PS_PLS_SET(UPS_PORT_LS_U0) |
 			    XHCI_PS_PED | /* enabled */
-			    XHCI_PS_SPEED_SET(dev->dev_ue->ue_usbspeed);
+			    pci_xhci_port_speed(dev->dev_ue);
 		}
 
 		DPRINTF(("Init port %d 0x%x", portn, port->portsc));
@@ -2903,7 +3088,11 @@ pci_xhci_parse_devices(struct pci_xhci_softc *sc, nvlist_t *nvl)
 
 bad:
 	for (i = 1; i <= XHCI_MAX_DEVS; i++) {
-		free(XHCI_DEVINST_PTR(sc, i));
+		dev = XHCI_DEVINST_PTR(sc, i);
+		if (dev != NULL && dev->dev_ue != NULL &&
+		    dev->dev_ue->ue_remove != NULL)
+			dev->dev_ue->ue_remove(dev->dev_sc);
+		free(dev);
 	}
 
 	free(sc->devices);
