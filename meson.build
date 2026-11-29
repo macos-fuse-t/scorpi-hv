@@ -184,6 +184,7 @@ host_src = files()
 if host_system == 'darwin'
     host_src += files(
         'src/mevent.c',
+        'src/audio_socket.c',
     )
 elif host_system == 'linux'
     host_src += files(

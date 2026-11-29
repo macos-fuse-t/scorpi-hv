@@ -44,6 +44,7 @@ install_headers(
   subdir: 'scorpi',
 )
 install_headers(
+  '../../include/scorpi/protocol/audio.h',
   '../../include/scorpi/protocol/endian.h',
   '../../include/scorpi/protocol/virtio_gpu.h',
   '../../include/scorpi/protocol/virtio_ring.h',
