@@ -8,7 +8,7 @@
 static hv_vm_config_t expected_config;
 static hv_return_t query_result, set_result, create_result;
 static unsigned int queries, sets, creates;
-static int cpu_crash = -1, cpu_stimers = -1;
+static int cpu_crash = -1, cpu_stimers = -1, cpu_spinlocks = -1;
 
 bool
 get_config_bool_default(const char *path, bool fallback)
@@ -17,6 +17,8 @@ get_config_bool_default(const char *path, bool fallback)
 		return (cpu_crash != 0);
 	if (strcmp(path, "cpu.hyperv.stimers") == 0 && cpu_stimers >= 0)
 		return (cpu_stimers != 0);
+	if (strcmp(path, "cpu.hyperv.spinlocks") == 0 && cpu_spinlocks >= 0)
+		return (cpu_spinlocks != 0);
 	return (fallback);
 }
 
@@ -71,9 +73,11 @@ main(void)
 	    HV_NO_RESOURCES, 1, 1);
 	for (cpu_crash = -1; cpu_crash <= 1; cpu_crash++) {
 		for (cpu_stimers = -1; cpu_stimers <= 1; cpu_stimers++) {
-			assert(hyperv_config_enabled(false) ==
-			    (cpu_crash != 0 || cpu_stimers == 1));
-			assert(!hyperv_config_enabled(true));
+			for (cpu_spinlocks = -1; cpu_spinlocks <= 1; cpu_spinlocks++) {
+				assert(hyperv_config_enabled(false) ==
+				    (cpu_crash != 0 || cpu_stimers == 1 || cpu_spinlocks == 1));
+				assert(!hyperv_config_enabled(true));
+			}
 		}
 	}
 	puts("HVF maximum IPA configuration and error propagation passed");

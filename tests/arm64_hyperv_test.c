@@ -30,6 +30,40 @@ static uint64_t fast(struct arm64_hyperv *hv, bool set, bool legacy,
 }
 static void put32(size_t off, uint32_t v) { memcpy(ram + off, &v, 4); }
 static void put64(size_t off, uint64_t v) { memcpy(ram + off, &v, 8); }
+static void test_spinlocks(struct arm64_hyperv *hv)
+{
+	uint64_t x[18] = {0}, saved[18];
+	assert(fast(hv, false, true, 0, 0x201, 0, x) == UINT64_C(1) << 32);
+	assert(x[15] == (UINT64_C(0xffffffff) << 32));
+	x[0] = 0x10008;
+	assert(invoke(hv, x, 1, 0) == 2);
+	hv->spinlocks_enabled = true;
+	assert(fast(hv, false, true, 0, 0x201, 0, x) == UINT64_C(1) << 32);
+	assert(x[15] == (UINT64_C(0xfff) << 32));
+	x[0] = (UINT64_C(1) << 32) | 0x10050;
+	assert(arm64_hyperv_call(hv, 1, x, 0, 1, map, NULL));
+	assert(x[0] == UINT64_C(1) << 32 && x[15] == (UINT64_C(0xffffffff) << 32));
+	x[0] = 0x10008;
+	assert(arm64_hyperv_call(hv, 1, x, 0, 1, map, NULL) && x[0] == 2);
+	for (unsigned legacy = 0; legacy < 2; legacy++) {
+		unsigned control = legacy ? 0 : 1;
+		memset(x, 0xab, sizeof(x));
+		x[0] = 0x46000001;
+		x[control] = 0x10008;
+		x[control + 1] = UINT32_MAX;
+		memcpy(saved, x, sizeof(x));
+		assert(invoke(hv, x, legacy, 3) == 0);
+		assert(memcmp(x + 1, saved + 1, sizeof(x) - sizeof(x[0])) == 0);
+	}
+	put64(64, 0xfff);
+	x[0] = 8; x[1] = 64; assert(invoke(hv, x, 1, 2) == 0);
+	x[0] = 8; x[1] = 65; assert(invoke(hv, x, 1, 2) == 4);
+	x[0] = 8; x[1] = sizeof(ram); assert(invoke(hv, x, 1, 2) == 4);
+	x[0] = 0x10008; x[1] = UINT64_C(1) << 32; assert(invoke(hv, x, 1, 2) == 3);
+	x[0] = (UINT64_C(1) << 32) | 0x10008; x[1] = 0; assert(invoke(hv, x, 1, 2) == 3);
+	x[0] = 0x10008; assert(invoke(hv, x, 1, 4) == 14);
+	hv->spinlocks_enabled = false;
+}
 static void kick(void *arg)
 {
 	atomic_fetch_add((_Atomic unsigned *)arg, 1);
@@ -172,6 +206,7 @@ int main(void)
 	assert(arm64_hyperv_init(&hv) == 0);
 	assert(arm64_hyperv_init(&other) == 0);
 	assert(hv.crash_enabled);
+	test_spinlocks(&hv);
 	/* Default Hyper-V discovery must not start or expose synthetic timers. */
 	assert(!hv.timers_enabled && !hv.worker_started);
 	assert(fast(&hv, false, true, 0, 0xb0002, 0, x) == 5);

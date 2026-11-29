@@ -8,12 +8,14 @@
  */
 #include <arch/arm64/hyperv.h>
 #include <inttypes.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <errno.h>
 #include "debug.h"
 
+#define HV_NOTIFY_LONG_SPIN_WAIT 0x0008u
 #define HV_GET_REGISTERS 0x50
 #define HV_SET_REGISTERS 0x51
 #define HV_SUCCESS 0
@@ -311,7 +313,7 @@ read_register(struct arm64_hyperv *hv, uint32_t name, struct hv_value *v,
 		announce(hv);
 		break;
 	case 0x201: /* HvRegisterFeaturesInfo */
-		v->low = UINT64_C(0xffffffff) << 32; /* never notify spin waits */
+		v->low = (hv->spinlocks_enabled && cpu_count > 1 ? UINT64_C(0xfff) : UINT64_C(0xffffffff)) << 32;
 		break;
 	case 0x202: /* HvRegisterImplementationLimitsInfo */
 		v->low = cpu_count | ((uint64_t)cpu_count << 32);
@@ -585,6 +587,36 @@ arm64_hyperv_call(struct arm64_hyperv *hv, unsigned int imm, uint64_t x[18],
 	    x[0] == UINT64_C(0xc600ff01));
 	if (!uid && imm != 1 && !(imm == 0 && x[0] == UINT64_C(0x46000001)))
 		return false;
+	unsigned int control_reg = imm == 1 ? 0 : 1;
+	uint64_t control = x[control_reg];
+	if (!uid && (control & 0xffff) == HV_NOTIFY_LONG_SPIN_WAIT) {
+		uint64_t input = x[control_reg + 1];
+		const uint64_t fast = UINT64_C(1) << 16;
+		if (!hv->spinlocks_enabled || cpu_count < 2)
+			x[0] = HV_INVALID_CODE;
+		else if (cpu >= cpu_count || cpu >= 64)
+			x[0] = HV_INVALID_VP;
+		else if ((control & ~fast) != HV_NOTIFY_LONG_SPIN_WAIT)
+			x[0] = HV_INVALID_INPUT;
+		else {
+			if (!(control & fast)) {
+				const void *p = map_parameters(map, arg, input, sizeof(input));
+				if (p == NULL) {
+					x[0] = HV_INVALID_ALIGNMENT;
+					return true;
+				}
+				memcpy(&input, p, sizeof(input));
+			}
+			if (input >> 32)
+				x[0] = HV_INVALID_INPUT;
+			else {
+				/* Advisory only. Yield the caller outside the partition lock. */
+				sched_yield();
+				x[0] = HV_SUCCESS;
+			}
+		}
+		return true;
+	}
 	pthread_mutex_lock(&hv->lock);
 	if (uid) {
 		x[0] = 0x4d32ba58; x[1] = 0xcd244764;
@@ -593,7 +625,6 @@ arm64_hyperv_call(struct arm64_hyperv *hv, unsigned int imm, uint64_t x[18],
 	} else if (cpu >= sizeof(hv->vp_enlightened)) {
 		x[0] = HV_INVALID_VP;
 	} else {
-		unsigned int control_reg = imm == 1 ? 0 : 1;
 		x[0] = register_call(hv, x, control_reg + 1, x[control_reg],
 		    cpu, cpu_count, map, arg);
 	}

@@ -9,14 +9,16 @@ cpu:
   hyperv:
     crash: true     # default: true
     stimers: false  # default: false
+    spinlocks: false
 ```
 
 | Feature | Default | Behavior |
 | --- | --- | --- |
 | `crash` | `true` | Writes guest crash notifications and bugcheck parameters to the VM log. |
 | `stimers` | `false` | Enables synthetic timers and the supporting clock and timer-message services. |
+| `spinlocks` | `false` | On guests with multiple vCPUs, recommends 4,095 spin attempts before notifying the hypervisor. A notification yields the calling vCPU thread to the host scheduler. |
 
-Hyper-V is active when either feature is enabled. Set both to false to disable
+Hyper-V is active when any feature is enabled. Set all three to false to disable
 it. There is no separate activation setting. Feature values must be `true` or
 `false`.
 

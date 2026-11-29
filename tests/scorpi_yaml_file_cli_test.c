@@ -90,20 +90,26 @@ test_hyperv_options(void)
 {
 	static const char *const yaml[] = {
 	    "cpu:\n  cores: 4\n  hyperv:\n    crash: true\n    stimers: true\n"
+	    "    spinlocks: true\n"
 	    "  nested-virt: false\nmemory: 4G\n",
 	    "cpu:\n  cores: 4\n  hyperv:\n    crash: false\n    stimers: false\n"
+	    "    spinlocks: false\n"
 	    "  nested-virt: false\nmemory: 4G\n",
 	    "cpu:\n  cores: 4\nmemory: 4G\n",
 	    "cpu:\n  cores: 4\n  hyperv:\n    stimers: true\nmemory: 4G\n",
 	    "cpu:\n  cores: 4\n  hyperv:\n    crash: false\n    stimers: true\n"
 	    "memory: 4G\n",
 	    "cpu:\n  cores: 4\n  hyperv: {}\nmemory: 4G\n",
+	    "cpu:\n  cores: 4\n  hyperv:\n    spinlocks: true\nmemory: 4G\n",
 	};
 	static const char *const expected_crash[] = {
-	    "true", "false", NULL, NULL, "false", NULL,
+	    "true", "false", NULL, NULL, "false", NULL, NULL,
 	};
 	static const char *const expected_stimers[] = {
-	    "true", "false", NULL, "true", "true", NULL,
+	    "true", "false", NULL, "true", "true", NULL, NULL,
+	};
+	static const char *const expected_spinlocks[] = {
+	    "true", "false", NULL, NULL, NULL, NULL, "true",
 	};
 
 	for (size_t i = 0; i < sizeof(yaml) / sizeof(yaml[0]); i++) {
@@ -116,6 +122,11 @@ test_hyperv_options(void)
 		assert(scorpi_vm_to_config(normalized, &config) == SCORPI_OK);
 		const char *hyperv = scorpi_config_get_value(config, "cpu.hyperv.crash");
 		const char *timer = scorpi_config_get_value(config, "cpu.hyperv.stimers");
+		const char *spinlocks = scorpi_config_get_value(config, "cpu.hyperv.spinlocks");
+		if (expected_spinlocks[i] == NULL)
+			assert(spinlocks == NULL);
+		else
+			assert(spinlocks != NULL && strcmp(spinlocks, expected_spinlocks[i]) == 0);
 		if (expected_crash[i] == NULL)
 			assert(hyperv == NULL);
 		else
@@ -143,6 +154,7 @@ test_invalid_hyperv_options(void)
 	    "cpu:\n  cores: 4\n  hyperv: true\n",
 	    "cpu:\n  cores: 4\n  hyperv:\n    enabled: true\n",
 	    "cpu:\n  cores: 4\n  hyperv:\n    stimers: invalid\n",
+	    "cpu:\n  cores: 4\n  hyperv:\n    spinlocks: invalid\n",
 	    "cpu:\n  cores: 4\n  hyperv:\n    stimers: 1\n",
 	    "cpu:\n  cores: 4\n  hyperv:\n    crash: []\n",
 	    "cpu:\n  cores: 4\n  hyperv:\n    stimer: true\n",

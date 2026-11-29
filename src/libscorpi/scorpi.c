@@ -887,6 +887,7 @@ scorpi_parse_bool_string(const char *value, bool *out_value)
 static const char *const scorpi_hyperv_options[] = {
 	"cpu.hyperv.crash",
 	"cpu.hyperv.stimers",
+	"cpu.hyperv.spinlocks",
 };
 
 static bool

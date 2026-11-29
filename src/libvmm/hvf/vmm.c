@@ -125,7 +125,8 @@ static bool
 hyperv_config_enabled(bool el2_enabled)
 {
 	return (!el2_enabled && (get_config_bool_default("cpu.hyperv.crash", true) ||
-	    get_config_bool_default("cpu.hyperv.stimers", false)));
+	    get_config_bool_default("cpu.hyperv.stimers", false) ||
+	    get_config_bool_default("cpu.hyperv.spinlocks", false)));
 }
 
 struct vmctx *
@@ -205,6 +206,7 @@ vm_openf(const char *name, int flags)
 		hv_vm_destroy();
 		return NULL;
 	}
+	ctx->hyperv.spinlocks_enabled = get_config_bool_default("cpu.hyperv.spinlocks", false);
 	ctx->hyperv.crash_enabled = get_config_bool_default("cpu.hyperv.crash", true);
 
 	return ctx;
