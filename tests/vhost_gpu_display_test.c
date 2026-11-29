@@ -131,6 +131,28 @@ int pci_vhost_bind_transport(struct pci_vhost_state *state, struct vmctx *ctx,
 void pci_lintr_deassert(struct pci_devinst *pi) { (void)pi; }
 int pci_msix_table_bar(struct pci_devinst *pi) { (void)pi; return (3); }
 int pci_msix_pba_bar(struct pci_devinst *pi) { (void)pi; return (3); }
+
+/* Display reset must not map guest rings, kick queues, or program MSI-X. */
+void *paddr_guest2host(struct vmctx *ctx, uintptr_t address, size_t size)
+{
+	(void)ctx; (void)address; (void)size;
+	abort();
+}
+
+int pci_vhost_notify_queue_kick(struct pci_vhost_state *state, struct vmctx *ctx,
+    const struct pci_vhost_transport_info *info, uint32_t index)
+{
+	(void)state; (void)ctx; (void)info; (void)index;
+	abort();
+}
+
+int pci_emul_msix_twrite(struct pci_devinst *pi, uint64_t offset, int size,
+    uint64_t value)
+{
+	(void)pi; (void)offset; (void)size; (void)value;
+	abort();
+}
+
 uint64_t pci_emul_msix_tread(struct pci_devinst *pi, uint64_t offset, int size)
 {
 	(void)pi; (void)offset; (void)size;

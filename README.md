@@ -19,6 +19,25 @@ pointing continues to use `mouse_event`. `get_framebuffer` advertises this throu
 new HID descriptor. No device configuration change is needed. Native checks:
 `meson test -C build-macos-arm64 usb_mouse_test console_relative_mouse_test`.
 
+### USB sound on macOS
+
+Add `sound` under `devices.usb` in a VM with an `xhci` controller.
+The guest sees **Scorpi Audio**, a USB Audio Class 1.0 device that plays
+48 kHz, 16-bit stereo. Set `socket` on the sound device to send playback
+to ScorpiViewer. With the field omitted, HV plays through the Mac’s default output.
+
+```yaml
+devices:
+  pci:
+    - device: xhci
+      slot: 4
+      id: xhci0
+  usb:
+    - device: sound
+      parent: xhci0
+      socket: /absolute/path/to/vm/runtime/audio.sock
+```
+
 ## Platform Support
 
 Currently, Scorpi runs on Linux/KVM X86/ARM64 and on Mac ARM64 using Apple's Hypervisor Framework.

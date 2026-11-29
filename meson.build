@@ -27,6 +27,8 @@ threads_dep = dependency('threads')
 platform_deps = []
 if host_system == 'linux'
     platform_deps += cc.find_library('rt', required: false)
+elif host_system == 'darwin'
+    platform_deps += dependency('appleframeworks', modules: ['AudioToolbox'])
 endif
 
 libslirp_proj = subproject(
@@ -184,6 +186,7 @@ host_src = files()
 if host_system == 'darwin'
     host_src += files(
         'src/mevent.c',
+        'src/usb_audio.c',
         'src/audio_socket.c',
     )
 elif host_system == 'linux'
