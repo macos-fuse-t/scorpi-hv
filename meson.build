@@ -144,6 +144,7 @@ runtime_core_sources = files(
     'src/vmgenc.c',
     'src/pci_hostbridge.c',
     'src/pci_ahci.c',
+    'src/pci_nvme.c',
     'src/block_if.c',
     'src/virtio.c',
     'src/virtio_vhost_transport.c',

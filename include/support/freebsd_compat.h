@@ -69,6 +69,10 @@
 #define	MAXCOMLEN	16
 #endif
 
+#ifndef SPECNAMELEN
+#define	SPECNAMELEN	255
+#endif
+
 #ifndef NBBY
 #define	NBBY	8
 #endif

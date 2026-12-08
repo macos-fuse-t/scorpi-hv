@@ -53,6 +53,14 @@ static inline int atomic_cmpset_ptr(long *ptr, long expected, long desired) {
     return atomic_compare_exchange_strong((atomic_long*) ptr, &expected, desired);
 }
 
+static inline uint16_t atomic_load_acq_short(volatile uint16_t *ptr) {
+    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+}
+
+static inline void atomic_store_short(volatile uint16_t *ptr, uint16_t value) {
+    __atomic_store_n(ptr, value, __ATOMIC_RELAXED);
+}
+
 static inline int32_t atomic_load_32(const int32_t *obj) {
     return __atomic_load_n(obj, __ATOMIC_SEQ_CST);
 }
