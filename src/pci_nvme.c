@@ -95,7 +95,7 @@ static int nvme_debug = 0;
 /* defaults; can be overridden */
 #define	NVME_MSIX_BAR		4
 
-#define	NVME_IOSLOTS		8
+#define	NVME_IOSLOTS		128
 
 /* The NVMe spec defines bits 13:4 in BAR0 as reserved */
 #define NVME_MMIO_SPACE_MIN	(1 << 14)
@@ -112,6 +112,14 @@ static int nvme_debug = 0;
 /* Note the + 1 allows for the initial descriptor to not be page aligned */
 #define	NVME_MAX_IOVEC		((1 << NVME_MDTS) + 1)
 #define	NVME_MAX_DATA_SIZE	((1 << NVME_MDTS) * NVME_MPSMIN_BYTES)
+
+/* Force Unit Access: CDW12 bit 30 of Read, Write and Write Zeroes */
+#define	NVME_IO_FUA		(1U << 30)
+
+/* Write Zeroes sources its data from this shared zero buffer */
+#define	NVME_WRZERO_CHUNK	(1024 * 1024)
+#define	NVME_WRZERO_IOV		16
+static uint8_t nvme_zero_buf[NVME_WRZERO_CHUNK];
 
 /* This is a synthetic status code to indicate there is no status */
 #define NVME_NO_STATUS		0xffff
@@ -223,6 +231,12 @@ struct pci_nvme_ioreq {
 	uint64_t	prev_gpaddr;
 	size_t		prev_size;
 	size_t		bytes;
+
+	/* flush before completing (FUA, or write cache disabled) */
+	bool		flush_after;
+	/* Write Zeroes progress */
+	uint64_t	wz_offset;
+	uint64_t	wz_resid;
 
 	struct blockif_req io_req;
 
@@ -444,6 +458,10 @@ static void nvme_feature_async_event(struct pci_nvme_softc *,
     struct nvme_feature_obj *,
     struct nvme_command *,
     struct nvme_completion *);
+static void nvme_feature_vwc(struct pci_nvme_softc *,
+    struct nvme_feature_obj *,
+    struct nvme_command *,
+    struct nvme_completion *);
 
 static void *aen_thr(void *arg);
 
@@ -585,7 +603,7 @@ pci_nvme_init_ctrldata(struct pci_nvme_softc *sc)
 	    NVMEF(NVME_CTRLR_DATA_CQES_MIN, 4);
 	cd->nn = 1;	/* number of namespaces */
 
-	cd->oncs = 0;
+	cd->oncs = NVMEM(NVME_CTRLR_DATA_ONCS_WRZERO);
 	switch (sc->dataset_management) {
 	case NVME_DATASET_MANAGEMENT_AUTO:
 		if (sc->nvstore.deallocate)
@@ -600,7 +618,14 @@ pci_nvme_init_ctrldata(struct pci_nvme_softc *sc)
 
 	cd->fna = NVMEM(NVME_CTRLR_DATA_FNA_FORMAT_ALL);
 
-	cd->vwc = NVMEF(NVME_CTRLR_DATA_VWC_ALL, NVME_CTRLR_DATA_VWC_ALL_NO);
+	/*
+	 * Writes land in the host page cache until the backing store is
+	 * flushed, so report a volatile write cache. Guests then send Flush
+	 * (and FUA) when they need durability. Flush also accepts the
+	 * broadcast namespace ID.
+	 */
+	cd->vwc = NVMEM(NVME_CTRLR_DATA_VWC_PRESENT) |
+	    NVMEF(NVME_CTRLR_DATA_VWC_ALL, NVME_CTRLR_DATA_VWC_ALL_YES);
 
 	ret = snprintf(cd->subnqn, sizeof(cd->subnqn),
 	    "nqn.2013-12.org.freebsd:bhyve-%s-%u-%u-%u",
@@ -716,6 +741,11 @@ pci_nvme_init_features(struct pci_nvme_softc *sc)
 			sc->feat[fid].set = nvme_feature_async_event;
 			/* Enable all AENs by default */
 			sc->feat[fid].cdw11 = PCI_NVME_AEN_DEFAULT_MASK;
+			break;
+		case NVME_FEAT_VOLATILE_WRITE_CACHE:
+			sc->feat[fid].set = nvme_feature_vwc;
+			/* Write cache enabled by default */
+			sc->feat[fid].cdw11 = 1;
 			break;
 		default:
 			sc->feat[fid].set = nvme_feature_invalid_cb;
@@ -1720,6 +1750,23 @@ nvme_feature_async_event(struct pci_nvme_softc *sc __unused,
 		pci_nvme_status_genc(&compl->status, NVME_SC_INVALID_FIELD);
 }
 
+static void
+nvme_feature_vwc(struct pci_nvme_softc *sc __unused,
+    struct nvme_feature_obj *feat __unused,
+    struct nvme_command *command,
+    struct nvme_completion *compl)
+{
+	/* Only bit 0 (Volatile Write Cache Enable) is defined */
+	if (command->cdw11 & ~1U)
+		pci_nvme_status_genc(&compl->status, NVME_SC_INVALID_FIELD);
+}
+
+static bool
+pci_nvme_write_cache_enabled(struct pci_nvme_softc *sc)
+{
+	return ((sc->feat[NVME_FEAT_VOLATILE_WRITE_CACHE].cdw11 & 1) != 0);
+}
+
 #define NVME_TEMP_THRESH_OVER	0
 #define NVME_TEMP_THRESH_UNDER	1
 static void
@@ -2088,12 +2135,6 @@ pci_nvme_handle_admin_cmd(struct pci_nvme_softc* sc, uint64_t value)
 			DPRINTF("%s command GET_FEATURES", __func__);
 			nvme_opc_get_features(sc, cmd, &compl);
 			break;
-		case NVME_OPC_FIRMWARE_ACTIVATE:
-			DPRINTF("%s command FIRMWARE_ACTIVATE", __func__);
-			pci_nvme_status_tc(&compl.status,
-			    NVME_SCT_COMMAND_SPECIFIC,
-			    NVME_SC_INVALID_FIRMWARE_SLOT);
-			break;
 		case NVME_OPC_ASYNC_EVENT_REQUEST:
 			DPRINTF("%s command ASYNC_EVENT_REQ", __func__);
 			nvme_opc_async_event_req(sc, cmd, &compl);
@@ -2106,15 +2147,6 @@ pci_nvme_handle_admin_cmd(struct pci_nvme_softc* sc, uint64_t value)
 				break;
 			}
 			nvme_opc_format_nvm(sc, cmd, &compl);
-			break;
-		case NVME_OPC_SECURITY_SEND:
-		case NVME_OPC_SECURITY_RECEIVE:
-		case NVME_OPC_SANITIZE:
-		case NVME_OPC_GET_LBA_STATUS:
-			DPRINTF("%s command OPC=%#x (unsupported)", __func__,
-			    cmd->opc);
-			/* Valid but unsupported opcodes */
-			pci_nvme_status_genc(&compl.status, NVME_SC_INVALID_FIELD);
 			break;
 		default:
 			DPRINTF("%s command OPC=%#X (not implemented)",
@@ -2350,6 +2382,9 @@ pci_nvme_get_ioreq(struct pci_nvme_softc *sc)
 	req->io_req.br_param = req;
 	req->prev_gpaddr = 0;
 	req->prev_size = 0;
+	req->flush_after = false;
+	req->wz_offset = 0;
+	req->wz_resid = 0;
 
 	return req;
 }
@@ -2372,6 +2407,26 @@ pci_nvme_io_done(struct blockif_req *br, int err)
 	pci_nvme_stats_write_read_update(req->sc, req->opc,
 	    req->bytes, status);
 	pci_nvme_release_ioreq(req->sc, req);
+}
+
+/*
+ * Completion for writes that must be durable before they complete: Force
+ * Unit Access was set or the guest disabled the volatile write cache.
+ */
+static void
+pci_nvme_write_flush_done(struct blockif_req *br, int err)
+{
+	struct pci_nvme_ioreq *req = br->br_param;
+
+	if (err == 0) {
+		br->br_callback = pci_nvme_io_done;
+		err = blockif_flush(req->sc->nvstore.ctx, br);
+		if (err == 0)
+			return;
+		if (err == EOPNOTSUPP)
+			err = 0;
+	}
+	pci_nvme_io_done(br, err);
 }
 
 /*
@@ -2504,7 +2559,8 @@ nvme_write_read_blockif(struct pci_nvme_softc *sc,
 			prp_list++;
 		}
 	}
-	req->io_req.br_callback = pci_nvme_io_done;
+	req->io_req.br_callback = req->flush_after ?
+	    pci_nvme_write_flush_done : pci_nvme_io_done;
 	if (is_write)
 		err = blockif_write(nvstore->ctx, &req->io_req);
 	else
@@ -2548,6 +2604,8 @@ nvme_opc_write_read(struct pci_nvme_softc *sc,
 
 	req->bytes = bytes;
 	req->io_req.br_offset = lba;
+	req->flush_after = is_write && ((cmd->cdw12 & NVME_IO_FUA) != 0 ||
+	    !pci_nvme_write_cache_enabled(sc));
 
 	/* PRP bits 1:0 must be zero */
 	cmd->prp1 &= ~0x3UL;
@@ -2568,6 +2626,99 @@ out:
 		pci_nvme_stats_write_read_update(sc, cmd->opc, bytes, *status);
 
 	return (pending);
+}
+
+static void pci_nvme_write_zeroes_done(struct blockif_req *br, int err);
+
+/* Queue the next chunk of zeroes; the iovs all reference nvme_zero_buf */
+static int
+pci_nvme_write_zeroes_next(struct pci_nvme_ioreq *req)
+{
+	struct blockif_req *br = &req->io_req;
+	uint64_t len, left;
+	int i;
+
+	len = MIN(req->wz_resid, (uint64_t)NVME_WRZERO_CHUNK * NVME_WRZERO_IOV);
+	for (i = 0, left = len; left != 0; i++) {
+		size_t n = MIN(left, NVME_WRZERO_CHUNK);
+
+		br->br_iov[i].iov_base = nvme_zero_buf;
+		br->br_iov[i].iov_len = n;
+		left -= n;
+	}
+	br->br_iovcnt = i;
+	br->br_offset = req->wz_offset;
+	br->br_resid = len;
+	br->br_param = req;
+	br->br_callback = pci_nvme_write_zeroes_done;
+
+	req->wz_offset += len;
+	req->wz_resid -= len;
+
+	return (blockif_write(req->sc->nvstore.ctx, br));
+}
+
+static void
+pci_nvme_write_zeroes_done(struct blockif_req *br, int err)
+{
+	struct pci_nvme_ioreq *req = br->br_param;
+
+	if (err == 0 && req->wz_resid != 0) {
+		err = pci_nvme_write_zeroes_next(req);
+		if (err == 0)
+			return;
+	}
+	if (err == 0 && req->flush_after) {
+		pci_nvme_write_flush_done(br, 0);
+		return;
+	}
+	pci_nvme_io_done(br, err);
+}
+
+/*
+ * Write Zeroes writes real zeroes. Deallocation is only a hint, and
+ * discarding in an overlay could expose data from a lower layer.
+ */
+static bool
+nvme_opc_write_zeroes(struct pci_nvme_softc *sc,
+    struct nvme_command *cmd,
+    struct pci_nvme_blockstore *nvstore,
+    struct pci_nvme_ioreq *req,
+    uint16_t *status)
+{
+	uint64_t lba, nblocks, offset, bytes;
+
+	lba = ((uint64_t)cmd->cdw11 << 32) | cmd->cdw10;
+	nblocks = (cmd->cdw12 & 0xFFFF) + 1;
+
+	if (pci_nvme_out_of_range(nvstore, lba, nblocks)) {
+		WPRINTF("%s command would exceed LBA range(slba=%#lx nblocks=%#lx)",
+		    __func__, lba, nblocks);
+		pci_nvme_status_genc(status, NVME_SC_LBA_OUT_OF_RANGE);
+		return (false);
+	}
+
+	offset = lba << nvstore->sectsz_bits;
+	bytes = nblocks << nvstore->sectsz_bits;
+
+	if (nvstore->type == NVME_STOR_RAM) {
+		memset((uint8_t *)nvstore->ctx + offset, 0, bytes);
+		pci_nvme_status_genc(status, NVME_SC_SUCCESS);
+		return (false);
+	}
+
+	req->bytes = 0;
+	req->wz_offset = offset;
+	req->wz_resid = bytes;
+	req->flush_after = (cmd->cdw12 & NVME_IO_FUA) != 0 ||
+	    !pci_nvme_write_cache_enabled(sc);
+
+	if (pci_nvme_write_zeroes_next(req) != 0) {
+		pci_nvme_status_genc(status, NVME_SC_INTERNAL_DEVICE_ERROR);
+		return (false);
+	}
+
+	return (true);
 }
 
 static void
@@ -2755,7 +2906,9 @@ pci_nvme_handle_io_cmd(struct pci_nvme_softc* sc, uint16_t idx)
 		sqhead = (sqhead + 1) % sq->size;
 
 		nsid = le32toh(cmd->nsid);
-		if ((nsid == 0) || (nsid > sc->ctrldata.nn)) {
+		if ((nsid == 0) || ((nsid > sc->ctrldata.nn) &&
+		    !(cmd->opc == NVME_OPC_FLUSH &&
+		    nsid == NVME_GLOBAL_NAMESPACE_TAG))) {
 			pci_nvme_status_genc(&status,
 			    NVME_SC_INVALID_NAMESPACE_OR_FORMAT);
 			status |= NVMEM(NVME_STATUS_DNR);
@@ -2786,10 +2939,8 @@ pci_nvme_handle_io_cmd(struct pci_nvme_softc* sc, uint16_t idx)
 			    req, &status);
 			break;
 		case NVME_OPC_WRITE_ZEROES:
-			/* TODO: write zeroes
-			WPRINTF("%s write zeroes lba 0x%lx blocks %u",
-			        __func__, lba, cmd->cdw12 & 0xFFFF); */
-			pci_nvme_status_genc(&status, NVME_SC_SUCCESS);
+			pending = nvme_opc_write_zeroes(sc, cmd, &sc->nvstore,
+			    req, &status);
 			break;
 		case NVME_OPC_DATASET_MANAGEMENT:
  			pending = nvme_opc_dataset_mgmt(sc, cmd, &sc->nvstore,
@@ -3276,6 +3427,9 @@ pci_nvme_parse_config(struct pci_nvme_softc *sc, nvlist_t *nvl)
 		}
 		sc->nvstore.type = NVME_STOR_BLOCKIF;
 		sc->nvstore.size = blockif_size(sc->nvstore.ctx);
+		/* Every I/O slot must fit in the blockif request queue */
+		if (sc->ioslots > (uint32_t)blockif_queuesz(sc->nvstore.ctx))
+			sc->ioslots = blockif_queuesz(sc->nvstore.ctx);
 	}
 
 	if (sectsz == 512 || sectsz == 4096 || sectsz == 8192)
