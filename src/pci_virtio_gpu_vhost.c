@@ -23,6 +23,7 @@
 
 #include <scorpi/protocol/vhost_user.h>
 #include <scorpi/protocol/virtio_gpu_user.h>
+#include <scorpi/protocol/virtio_gpu_system_display.h>
 
 #include "bhyverun.h"
 #include "config.h"
@@ -106,6 +107,7 @@ struct pci_vhost_softc {
 	bool legacy_fb_direct_mapped;
 	bool renderer_scanout_active;
 	bool renderer_surface_active;
+	bool system_display_active;
 	uint64_t legacy_fb_direct_gpa;
 	char legacy_fb_shm_name[PSHMNAMLEN];
 	char renderer_scanout_shm_name[PSHMNAMLEN];
@@ -313,12 +315,12 @@ pci_vhost_backend_event(void *opaque, const struct scorpi_vhost_msg *msg)
 		break;
 	}
 	case SCORPI_VHOST_MSG_DIRTY_RECT:
-		if (sc->renderer_scanout_active || sc->renderer_surface_active)
+		if (!sc->system_display_active && (sc->renderer_scanout_active || sc->renderer_surface_active))
 			pci_vhost_apply_renderer_dirty_rect(
 			    &msg->payload.dirty_rect);
 		break;
 	case SCORPI_VHOST_MSG_CURSOR:
-		if (sc->hardware_mouse_enabled)
+		if (!sc->system_display_active && sc->hardware_mouse_enabled)
 			pci_vhost_apply_renderer_cursor(&msg->payload.cursor);
 		break;
 	default:
@@ -367,6 +369,7 @@ pci_vhost_apply_renderer_scanout(struct pci_vhost_softc *sc,
 	uint32_t stride;
 	uint32_t format;
 
+	if (sc->system_display_active) return;
 	if ((scanout->flags & SCORPI_VHOST_SCANOUT_F_ENABLED) == 0 ||
 	    scanout->width == 0 || scanout->height == 0) {
 		const bool was_active = sc->renderer_scanout_active;
@@ -411,6 +414,7 @@ pci_vhost_apply_renderer_display_surface(struct pci_vhost_softc *sc,
 {
 	const uint64_t diagnostic_sequence =
 	    ((uint64_t)surface->reserved1 << 32) | surface->reserved0;
+	if (sc->system_display_active) return;
 
 	if ((surface->flags & SCORPI_VHOST_DISPLAY_SURFACE_F_ENABLED) == 0 ||
 	    surface->width == 0 || surface->height == 0 ||
@@ -590,6 +594,10 @@ pci_vhost_legacy_ctrl_read(struct pci_vhost_softc *sc, uint64_t offset,
 		return (0);
 
 	switch (offset) {
+    case SCORPI_SYSTEM_DISPLAY_MAGIC_OFFSET:
+        return size==4 ? SCORPI_SYSTEM_DISPLAY_MAGIC : 0;
+    case SCORPI_SYSTEM_DISPLAY_COMMAND_OFFSET:
+        return size==4 && sc->system_display_active ? SCORPI_SYSTEM_DISPLAY_ENABLE : 0;
 	case 0:
 		value = VHOST_LEGACY_FB_SIZE;
 		break;
@@ -616,6 +624,27 @@ pci_vhost_legacy_ctrl_write(struct pci_vhost_softc *sc, uint64_t offset,
 		return;
 
 	switch (offset) {
+    case SCORPI_SYSTEM_DISPLAY_COMMAND_OFFSET:
+        if (size != 4 || value != SCORPI_SYSTEM_DISPLAY_ENABLE ||
+            !sc->legacy_fb_base || !scorpi_system_display_layout(sc->resx, sc->resy, sc->legacy_fb_size, NULL))
+            return;
+        if (sc->system_display_active)
+            return;
+        // Invalidate a pending retention request before entering the cold-reset
+        // path. Command zero cannot match a renderer power reply, even when the
+        // serial has saturated. Crash takeover does not require power-feature
+        // negotiation or a renderer acknowledgement.
+        sc->power_command = 0;
+        sc->power_cookie = 0;
+        sc->power_saved_status = 0;
+        sc->power_send = false;
+        sc->power_status = SCORPI_GPU_POWER_ACTIVE;
+        console_set_mouse_scanout(false, 0, 0, 0, 0, 0, 0, NULL);
+        // This stops ring admission and posts the normal asynchronous reset
+        // join. Legacy scanout is available immediately, without a GPU wait.
+        pci_vhost_reset(sc);
+        sc->system_display_active = true;
+        break;
 	case 4:
 		sc->resx = (uint32_t)value;
 		if (!sc->renderer_scanout_active && !sc->renderer_surface_active)
@@ -662,8 +691,12 @@ pci_vhost_barread(struct pci_devinst *pi, int baridx, uint64_t offset, int size)
 	struct pci_vhost_softc *sc = pi->pi_arg;
 
 	switch (baridx) {
-	case VHOST_LEGACY_CTRL_BAR:
-		return (pci_vhost_legacy_ctrl_read(sc, offset, size));
+	case VHOST_LEGACY_CTRL_BAR: {
+        pthread_mutex_lock(&sc->vsc_mtx);
+        uint64_t result = pci_vhost_legacy_ctrl_read(sc, offset, size);
+        pthread_mutex_unlock(&sc->vsc_mtx);
+        return result;
+    }
 	case VHOST_LEGACY_FB_BAR:
 		return (pci_vhost_legacy_fb_read(sc, offset, size));
 	case SCORPI_GPU_USER_NOTIFY_BAR:
@@ -708,7 +741,9 @@ pci_vhost_barwrite(struct pci_devinst *pi, int baridx, uint64_t offset,
 
 	switch (baridx) {
 	case VHOST_LEGACY_CTRL_BAR:
+        pthread_mutex_lock(&sc->vsc_mtx);
 		pci_vhost_legacy_ctrl_write(sc, offset, size, value);
+        pthread_mutex_unlock(&sc->vsc_mtx);
 		break;
 	case VHOST_LEGACY_FB_BAR:
 		pci_vhost_legacy_fb_write(sc, offset, size, value);
@@ -867,6 +902,7 @@ pci_vhost_reset(void *vsc)
 		return;
 	}
 
+	sc->system_display_active = false;
 	memset(sc->vhost.queue_resetting, 0, sizeof(sc->vhost.queue_resetting));
 	memset(sc->queue_resets, 0, sizeof(sc->queue_resets));
 	memset(sc->queue_reset_send, 0, sizeof(sc->queue_reset_send));

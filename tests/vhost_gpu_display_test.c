@@ -8,6 +8,8 @@
 uuid_t vm_uuid;
 int raw_stdio;
 static bool surface_active;
+static bool expect_system_cursor_hide;
+static unsigned system_cursor_hides;
 static uint32_t last_source_width, last_source_height;
 static int last_output_width, last_output_height;
 static char events[64];
@@ -71,8 +73,9 @@ void console_move_cursor(int x, int y)
 void console_set_mouse_scanout(bool active, int w, int h, int stride,
     uint32_t format, int hot_x, int hot_y, const char *name)
 {
-	(void)active; (void)w; (void)h; (void)stride; (void)format;
-	(void)hot_x; (void)hot_y; (void)name; assert(false);
+    assert(expect_system_cursor_hide && !active && !w && !h && !stride &&
+        !format && !hot_x && !hot_y && !name);
+    ++system_cursor_hides;record('C');
 }
 
 void console_set_display_surface(bool active, int w, int h, uint32_t format,
@@ -328,6 +331,89 @@ int main(void)
 	assert(!sc.queues[0].vq_enabled && !sc.queues[67].vq_enabled);
 	pci_vhost_send_queue_resets(sc.reset_fds[0], EVF_READ, &sc);
 	assert(resets == old_resets + 1);
+
+    // A CPU framebuffer takeover stops ring admission while the renderer still
+    // owns an IOSurface. Drawing needs neither a reset acknowledgement nor a GPU.
+    uint8_t crash_pixels[64];memset(crash_pixels,0xa5,sizeof(crash_pixels));
+    sc.legacy_fb_base=crash_pixels;sc.legacy_fb_size=sizeof(crash_pixels);
+    sc.resx=sc.resy=2;sc.renderer_surface_active=surface_active=true;
+    sc.vsc_vs.vs_status=VIRTIO_CONFIG_STATUS_DRIVER_OK;
+    assert(pci_vhost_barread(&pi,VHOST_LEGACY_CTRL_BAR,SCORPI_SYSTEM_DISPLAY_MAGIC_OFFSET,4)==SCORPI_SYSTEM_DISPLAY_MAGIC);
+    assert(pci_vhost_barread(&pi,VHOST_LEGACY_CTRL_BAR,SCORPI_SYSTEM_DISPLAY_MAGIC_OFFSET,2)==0);
+    assert(pci_vhost_barread(&pi,VHOST_LEGACY_CTRL_BAR,SCORPI_SYSTEM_DISPLAY_COMMAND_OFFSET,4)==0);
+    before=event_count;
+    pci_vhost_barwrite(&pi,VHOST_LEGACY_CTRL_BAR,SCORPI_SYSTEM_DISPLAY_COMMAND_OFFSET,2,SCORPI_SYSTEM_DISPLAY_ENABLE);
+    pci_vhost_barwrite(&pi,VHOST_LEGACY_CTRL_BAR,SCORPI_SYSTEM_DISPLAY_COMMAND_OFFSET,4,99);
+    assert(event_count==before && !sc.system_display_active);
+    sc.resx=0;
+    pci_vhost_barwrite(&pi,VHOST_LEGACY_CTRL_BAR,SCORPI_SYSTEM_DISPLAY_COMMAND_OFFSET,4,SCORPI_SYSTEM_DISPLAY_ENABLE);
+    assert(event_count==before && !sc.system_display_active);sc.resx=2;
+    sc.legacy_fb_size=63;
+    pci_vhost_barwrite(&pi,VHOST_LEGACY_CTRL_BAR,SCORPI_SYSTEM_DISPLAY_COMMAND_OFFSET,4,SCORPI_SYSTEM_DISPLAY_ENABLE);
+    assert(event_count==before && !sc.system_display_active);sc.legacy_fb_size=64;
+    expect_system_cursor_hide=true;
+    const unsigned crash_resets_before=resets,crash_power_before=power_requests;
+    const uint32_t crash_generation=sc.vhost.reset_generation;
+    // Cover a retained adapter and saturated power serial with no negotiated
+    // power feature. Takeover must still request a real cold backend reset.
+    sc.power_status=SCORPI_GPU_POWER_SAVED;
+    sc.power_serial=UINT64_MAX;sc.power_cookie=0x1234;
+    sc.power_command=SCORPI_GPU_POWER_SAVE;sc.power_send=true;
+    sc.power_saved_status=VIRTIO_CONFIG_STATUS_DRIVER_OK;
+    sc.vsc_consts.vc_hv_caps=0;
+    sc.queues[67].vq_last_avail=456;
+    pci_vhost_barwrite(&pi,VHOST_LEGACY_CTRL_BAR,SCORPI_SYSTEM_DISPLAY_COMMAND_OFFSET,4,SCORPI_SYSTEM_DISPLAY_ENABLE);
+    assert(sc.device_reset_pending && sc.vsc_vs.vs_status==VIRTIO_CONFIG_S_NEEDS_RESET);
+    assert(sc.vhost.reset_generation!=crash_generation && !sc.queues[67].vq_last_avail);
+    assert(sc.power_status==SCORPI_GPU_POWER_ACTIVE && !sc.power_send && !sc.power_command && !sc.power_cookie && !sc.power_saved_status);
+    assert(resets==crash_resets_before && power_requests==crash_power_before);
+    assert(sc.system_display_active && !sc.renderer_surface_active && !sc.renderer_scanout_active && !surface_active);
+    assert(event_count==before+3 && events[before]=='C' && events[before+1]=='U' && events[before+2]=='L');
+    assert(system_cursor_hides==1);
+    assert(pci_vhost_barread(&pi,VHOST_LEGACY_CTRL_BAR,SCORPI_SYSTEM_DISPLAY_COMMAND_OFFSET,4)==SCORPI_SYSTEM_DISPLAY_ENABLE);
+    for(unsigned i=0;i<sizeof(crash_pixels);++i)assert(crash_pixels[i]==0);
+    // Subsequent CPU stores need no renderer transaction or completion.
+    pci_vhost_legacy_fb_write(&sc,0,4,0x00ffffffu);
+    uint32_t pixel;memcpy(&pixel,crash_pixels,4);assert(pixel==0x00ffffffu);
+    before=event_count;
+    const uint32_t active_generation=sc.vhost.reset_generation;
+    pci_vhost_barwrite(&pi,VHOST_LEGACY_CTRL_BAR,SCORPI_SYSTEM_DISPLAY_COMMAND_OFFSET,4,SCORPI_SYSTEM_DISPLAY_ENABLE);
+    memcpy(&pixel,crash_pixels,4);
+    assert(pixel==0x00ffffffu && event_count==before && sc.vhost.reset_generation==active_generation && system_cursor_hides==1);
+    struct scorpi_vhost_msg stale_power={0};
+    stale_power.header.request=SCORPI_VHOST_MSG_GPU_POWER_DONE;
+    stale_power.header.size=sizeof(stale_power.payload.gpu_power);
+    stale_power.payload.gpu_power.serial=UINT64_MAX;
+    stale_power.payload.gpu_power.cookie=0x1234;
+    stale_power.payload.gpu_power.command=SCORPI_GPU_POWER_SAVE;
+    stale_power.payload.gpu_power.status=SCORPI_GPU_POWER_SAVED;
+    pci_vhost_backend_event(&sc,&stale_power);
+    stale_power.payload.gpu_power.status=SCORPI_GPU_POWER_FAILED;
+    pci_vhost_backend_event(&sc,&stale_power);
+    assert(sc.power_status==SCORPI_GPU_POWER_ACTIVE && sc.system_display_active);
+    surface.flags=SCORPI_VHOST_DISPLAY_SURFACE_F_ENABLED;
+    scanout.flags=SCORPI_VHOST_SCANOUT_F_ENABLED;
+    pci_vhost_apply_renderer_display_surface(&sc,&surface);
+    pci_vhost_apply_renderer_scanout(&sc,&scanout);
+    surface.flags=scanout.flags=0;
+    pci_vhost_apply_renderer_display_surface(&sc,&surface);
+    pci_vhost_apply_renderer_scanout(&sc,&scanout);
+    assert(event_count==before && sc.system_display_active);
+    memcpy(&pixel,crash_pixels,4);assert(pixel==0x00ffffffu);
+    // Completion of the asynchronous GPU reset must not erase CPU pixels or
+    // relinquish crash-screen ownership. Admission remains stopped at status 0.
+    pci_vhost_send_queue_resets(sc.reset_fds[0],EVF_READ,&sc);
+    memcpy(&pixel,crash_pixels,4);
+    assert(resets==crash_resets_before+1 && power_requests==crash_power_before);
+    assert(!sc.device_reset_pending && sc.vsc_vs.vs_status==0 && sc.system_display_active && pixel==0x00ffffffu);
+    // A subsequent cold driver reset, followed by fresh frames, relinquishes ownership.
+    vi_pci_reset(&pi);assert(!sc.system_display_active);
+    pci_vhost_send_queue_resets(sc.reset_fds[0],EVF_READ,&sc);
+    sc.vsc_vs.vs_status=VIRTIO_CONFIG_STATUS_DRIVER_OK;
+    surface.flags=SCORPI_VHOST_DISPLAY_SURFACE_F_ENABLED;
+    pci_vhost_apply_renderer_display_surface(&sc,&surface);
+    assert(sc.renderer_surface_active && surface_active);
+
 	pthread_mutex_destroy(&sc.vsc_mtx);
 	close(sc.reset_fds[0]);
 	close(sc.reset_fds[1]);

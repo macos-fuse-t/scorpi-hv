@@ -50,6 +50,7 @@ install_headers(
   '../../include/scorpi/protocol/virtio_ring.h',
   '../../include/scorpi/protocol/virtio_vhost.h',
   '../../include/scorpi/protocol/virtio_gpu_user.h',
+  '../../include/scorpi/protocol/virtio_gpu_system_display.h',
   '../../include/scorpi/protocol/vhost_user.h',
   subdir: 'scorpi/protocol',
 )
